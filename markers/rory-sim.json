@@ -1,0 +1,54 @@
+{
+ "clip": "rory-sim",
+ "title": "Rory McIlroy \u00b7 Driver",
+ "handed": "right",
+ "height_in": 69,
+ "capture_note": "TaylorMade slow motion, plays at 24 fps",
+ "markers_source": "markers set from the frames, checked by hand on Nov 22",
+ "note": "Face on and down the line are the same swing, frame for frame.",
+ "views": {
+  "face-on": {
+   "positive_x": 1,
+   "positions": {
+    "P1": 30,
+    "P2": 147,
+    "P3": 194,
+    "P4": 274,
+    "P5": 335,
+    "P6": 364,
+    "P7": 381,
+    "P8": 400,
+    "P9": 406,
+    "P10": 620
+   }
+  },
+  "down-the-line": {
+   "positive_x": 1,
+   "positions": {
+    "P1": 30,
+    "P2": 146,
+    "P3": 193,
+    "P4": 273,
+    "P5": 334,
+    "P6": 363,
+    "P7": 380,
+    "P8": 399,
+    "P9": 405,
+    "P10": 620
+   }
+  }
+ },
+ "marker_notes": {
+  "P1": "club starts drifting back around frame 33-38",
+  "P2": "shaft level by eye, face on",
+  "P3": "lead arm level from the skeleton",
+  "P4": "hands highest from the skeleton; club nearly still 262-288, least certain marker",
+  "P5": "lead arm level from the skeleton",
+  "P6": "shaft level by eye",
+  "P7": "contact visible in frame 381",
+  "P8": "shaft level by eye",
+  "P9": "trail arm level from the skeleton",
+  "P10": "settled finish",
+  "down-the-line": "one frame earlier than face on: contact shows at frame 380 here and 381 face on"
+ }
+}

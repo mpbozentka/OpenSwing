@@ -1,0 +1,15 @@
+{
+ "_note": "ANSWER KEY. Never read by lab/track.py or any measuring step. Only the scoring step may open this file.",
+ "source": "Golf.com, 2019, GEARS capture of Rory McIlroy, TaylorMade M5 driver",
+ "caveat": "Different swing than the test video, so a few degrees of difference is expected even with perfect tracking.",
+ "values": {
+  "hip_turn_top_deg": 42,
+  "shoulder_turn_top_deg": 116,
+  "x_factor_top_deg": 75,
+  "shoulders_open_impact_deg": 35,
+  "hip_unwind_top_to_impact_deg_min": 100,
+  "upper_body_tilt_address_deg": 13,
+  "upper_body_tilt_impact_deg": 34,
+  "club_speed_mph": 122
+ }
+}

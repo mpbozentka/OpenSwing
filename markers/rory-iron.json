@@ -1,0 +1,41 @@
+{
+ "clip": "rory-iron",
+ "title": "Rory McIlroy \u00b7 Iron",
+ "handed": "right",
+ "height_in": 69.0,
+ "capture_note": "YouTube slow motion, iron",
+ "markers_source": "P1-P10 set by hand on 2026-11-23, except down-the-line P8, which was set from the frames",
+ "note": "Face on and down the line are two different swings (different days).",
+ "views": {
+  "face-on": {
+   "positive_x": 1,
+   "positions": {
+    "P1": 8,
+    "P2": 109,
+    "P3": 153,
+    "P4": 234,
+    "P5": 279,
+    "P6": 301,
+    "P7": 313,
+    "P8": 339,
+    "P9": 348,
+    "P10": 479
+   }
+  },
+  "down-the-line": {
+   "positive_x": 1,
+   "positions": {
+    "P1": 33,
+    "P2": 111,
+    "P3": 138,
+    "P4": 196,
+    "P5": 233,
+    "P6": 250,
+    "P7": 258,
+    "P8": 266,
+    "P9": 278,
+    "P10": 359
+   }
+  }
+ }
+}

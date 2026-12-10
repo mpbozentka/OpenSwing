@@ -1,0 +1,9 @@
+{
+ "clip": "rory-sim",
+ "title": "Rory McIlroy \u00b7 Driver",
+ "note": "Face on and down the line are the same swing, frame for frame.",
+ "views": {
+  "face-on": "out/rory-sim/face-on/result.json",
+  "down-the-line": "out/rory-sim/down-the-line/result.json"
+ }
+}

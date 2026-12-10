@@ -1,0 +1,9 @@
+{
+ "clip": "rory-iron",
+ "title": "Rory McIlroy \u00b7 Iron",
+ "note": "Face on and down the line are two different swings (different days).",
+ "views": {
+  "face-on": "out/rory-iron/face-on/result.json",
+  "down-the-line": "out/rory-iron/down-the-line/result.json"
+ }
+}
