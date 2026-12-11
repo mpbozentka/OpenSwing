@@ -5,6 +5,8 @@ out/*
 out/*/*.jpg
 out/*/*/*.jpg
 out/*/*.log
+out/*/job.json
+_archive/
 .venv/
 venv/
 __pycache__/

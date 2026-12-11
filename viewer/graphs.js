@@ -15,16 +15,63 @@
   try { const saved = JSON.parse(localStorage.getItem("lab.graphs") || "null"); if (saved && Array.isArray(saved.sel)) st = Object.assign(st, saved); } catch (e) {}
   const save = () => { try { localStorage.setItem("lab.graphs", JSON.stringify(st)); } catch (e) {} };
 
-  // Rory's swing for the same club, loaded only when asked for
+  // Comparison swing (follows the Compare tab selection), loaded only when asked for
   const model = { clip: null, views: {}, state: "idle" };
-  function modelClip() { const sw = S().swing; return /iron|wedge/i.test([sw.title, sw.clip].join(" ")) ? "rory-iron" : "rory-sim"; }
-  function loadModel() {
-    const clip = modelClip();
+  function swingsList() {
+    const ML = window.MotionLab;
+    return (ML && ML.getSwings && ML.getSwings()) || [];
+  }
+  function compareClip() {
+    const ML = window.MotionLab, sw = S().swing;
+    if (!sw) return null;
+    if (ML && ML.getCompareClip) {
+      const c = ML.getCompareClip();
+      if (c) return c;
+    }
+    if (window.Compare && window.Compare.modelName) {
+      const c = window.Compare.modelName();
+      if (c) return c;
+    }
+    return /iron|wedge/i.test([sw.title, sw.clip, sw.club].join(" ")) ? "rory-iron" : "rory-sim";
+  }
+  function compareFullTitle(clip) {
+    if (!clip) return "Model";
+    const s = swingsList().find((x) => x.clip === clip);
+    if (s) return s.title || [s.person, s.name].filter(Boolean).join(" · ") || clip;
+    if (window.Compare && window.Compare.modelTitle && window.Compare.modelName && window.Compare.modelName() === clip) {
+      return window.Compare.modelTitle();
+    }
+    if (/^rory-/i.test(clip)) return "Rory McIlroy";
+    return clip;
+  }
+  function compareShortName(clip) {
+    if (!clip) return "Model";
+    const list = swingsList();
+    const s = list.find((x) => x.clip === clip);
+    const sw = S().swing;
+    const mine = sw ? list.find((x) => x.clip === sw.clip) : null;
+    let label = "";
+    if (s) {
+      if (mine && s.person && mine.person && s.person.toLowerCase() === mine.person.toLowerCase()) {
+        label = s.name || s.title || clip;
+      } else {
+        label = s.person ? s.person.split(" ")[0] : (s.name || s.title || clip);
+      }
+    } else if (/^rory-/i.test(clip)) {
+      label = "Rory";
+    } else {
+      label = clip;
+    }
+    return label.length > 18 ? label.slice(0, 17) + "…" : label;
+  }
+  function loadModel(clip) {
+    if (!clip) return;
     if (model.clip === clip && model.state !== "idle") return;
     model.clip = clip; model.state = "loading"; model.views = {};
-    Promise.all(Object.keys(VIEW_NAME).map((v) => fetch("/out/" + clip + "/" + v + "/result.json", { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null)).catch(() => null).then((d) => { if (d) model.views[v] = d; })))
-      .then(() => { model.state = "ready"; sync(); });
+    const reqClip = clip;
+    Promise.all(Object.keys(VIEW_NAME).map((v) => fetch("/out/" + reqClip + "/" + v + "/result.json", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null)).catch(() => null).then((d) => { if (d && model.clip === reqClip) model.views[v] = d; })))
+      .then(() => { if (model.clip === reqClip) { model.state = "ready"; sync(); } });
   }
 
   // every swing is put on the same clock: 1 at P1 up to 10 at P10, so two videos or two golfers line up
@@ -50,9 +97,11 @@
     return out;
   }
   function nice(lo, hi, n) {
+    if (!isFinite(lo) || !isFinite(hi)) { lo = 0; hi = 1; }
     if (!(hi > lo)) { lo -= 1; hi += 1; }
     const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
-    const raw = (hi - lo) / n, mag = Math.pow(10, Math.floor(Math.log10(raw))), step = [1, 2, 2.5, 5, 10].map((k) => k * mag).find((s) => s >= raw);
+    const raw = (hi - lo) / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 2.5, 5, 10].map((k) => k * mag).find((s) => s >= raw) || mag || 1;
     const a = Math.floor(lo / step) * step, b = Math.ceil(hi / step) * step, ticks = [];
     for (let t = a; t <= b + step * 0.001; t += step) ticks.push(Math.round(t / step) * step);
     return { lo: a, hi: b, ticks, dec: Math.max(0, Math.min(3, (String(Number(step.toPrecision(3))).split(".")[1] || "").length)) };
@@ -83,7 +132,9 @@
   function sync() {
     const host = $("gdock");
     if (!host || !S().swing) return;
-    const now = [S().swing.clip, st.sel.join(","), st.x, st.rory, st.open, model.state, model.clip, host.clientWidth, window.innerHeight, graphH(),
+    const cmpClip = compareClip();
+    const cmpLabel = cmpClip ? compareShortName(cmpClip) : "";
+    const now = [S().swing.clip, cmpClip || "", cmpLabel, st.sel.join(","), st.x, st.rory, st.open, model.state, model.clip, host.clientWidth, window.innerHeight, graphH(),
       Object.keys(VIEW_NAME).map((v) => (S().views[v] ? frames(S().views[v]).join(".") : "")).join("|")].join("~");
     if (now !== sig) { sig = now; render(); }
     if (live) live(uOfFrame());
@@ -96,16 +147,20 @@
     const vars = allVars();
     st.sel = st.sel.filter((k) => vars.some((v) => v.key === k));
     if (st.x !== "time" && !vars.some((v) => v.key === st.x)) st.x = "time";
-    const isModel = /^rory-/.test(S().swing.clip);
-    if (st.rory && !isModel && st.open) loadModel();
+    const cmpClip = compareClip();
+    const canCmp = !!(cmpClip && cmpClip !== S().swing.clip);
+    const cmpLabel = canCmp ? compareShortName(cmpClip) : "";
+    const cmpTitle = canCmp ? compareFullTitle(cmpClip) : "";
+    if (st.rory && canCmp && st.open) loadModel(cmpClip);
+    const cmpReady = st.rory && canCmp && model.state === "ready" && model.clip === cmpClip;
     host.textContent = "";
     host.classList.toggle("shut", !st.open);
 
     const series = st.sel.map((k, i) => {
       const [v, id] = k.split(":");
       const mine = sample(S().views[v], id);
-      const rory = st.rory && !isModel && model.state === "ready" ? sample(model.views[v], id) : null;
-      return mine && { key: k, view: v, color: COLORS[i], m: mine.m, vals: mine.vals, rory: rory && rory.vals };
+      const other = cmpReady ? sample(model.views[v], id) : null;
+      return mine && { key: k, view: v, color: COLORS[i], m: mine.m, vals: mine.vals, rory: other && other.vals };
     }).filter(Boolean);
     const units = []; for (const s of series) if (!units.includes(s.m.unit)) units.push(s.m.unit);
 
@@ -128,10 +183,12 @@
       for (const q of vars) { const o = el("option", null, q.m.label + " (" + VIEW_NAME[q.view].toLowerCase() + ")"); o.value = q.key; xs.append(o); }
       xs.value = st.x; xs.addEventListener("change", () => { st.x = xs.value; save(); sync(); });
       xl.append(xs); bar.append(xl);
-      if (!isModel) {
+      if (canCmp) {
         const rl = el("label", "gr-ctl gr-check"); const rc = el("input"); rc.type = "checkbox"; rc.checked = st.rory;
         rc.addEventListener("change", () => { st.rory = rc.checked; save(); sync(); });
-        rl.append(rc, el("span", null, "Rory")); rl.title = "Lay Rory's swing with the same club over the graph, dashed"; bar.append(rl);
+        rl.append(rc, el("span", null, "Compare: " + cmpLabel));
+        rl.title = "Lay " + cmpTitle + " over the graph, dashed (change comparison swing on the Data tab)";
+        bar.append(rl);
       }
       const clr = el("button", "pill", "Clear"); clr.addEventListener("click", () => { st.sel = []; st.x = "time"; save(); window.MotionLab.render(); });
       bar.append(clr);
@@ -143,12 +200,12 @@
     if (!st.open || !series.length) return;
     const wrap = el("div", "gr-wrap");
     host.append(wrap);
-    draw(wrap, series, units);
+    draw(wrap, series, units, cmpReady, cmpLabel);
   }
 
   // graph height: what was dragged to (window.LabLayout.graphH), or a share of the window
   function graphH() { const L = window.LabLayout; return Math.round(L && L.graphH ? L.graphH : Math.max(170, Math.min(260, window.innerHeight * 0.26))); }
-  function draw(wrap, series, units) {
+  function draw(wrap, series, units, cmpReady, cmpLabel) {
     const W = Math.max(520, wrap.clientWidth - 8), H = graphH();
     const two = units.length > 1, L = 58, R = two ? 58 : 20, T = st.x === "time" ? 26 : 12, B = st.x === "time" ? 28 : 40;
     const svg = sv("svg", { viewBox: "0 0 " + W + " " + H, width: W, height: H, class: "gr-svg" });
@@ -158,20 +215,24 @@
       const [v, id] = st.x.split(":"); const sx = sample(S().views[v], id);
       if (!sx) { st.x = "time"; return render(); }
       xvals = sx.vals; xm = sx.m;
-      if (st.rory && model.state === "ready" && !/^rory-/.test(S().swing.clip)) { const r = sample(model.views[v], id); xr = r && r.vals; }
+      if (cmpReady) { const r = sample(model.views[v], id); xr = r && r.vals; }
     }
     // scales: one per unit, left then right
     const ax = {};
     units.slice(0, 2).forEach((u, i) => {
       const vs = [];
-      for (const s of series) if (s.m.unit === u) for (const arr of [s.vals, s.rory]) if (arr) for (const v of arr) if (v != null) vs.push(v);
-      const n = nice(Math.min.apply(null, vs), Math.max.apply(null, vs), 6);
+      for (const s of series) if (s.m.unit === u) for (const arr of [s.vals, s.rory]) if (arr) for (const v of arr) if (v != null && isFinite(v)) vs.push(v);
+      const lo = vs.length ? Math.min.apply(null, vs) : 0;
+      const hi = vs.length ? Math.max.apply(null, vs) : 1;
+      const n = nice(lo, hi, 6);
       ax[u] = Object.assign(n, { side: i, y: (v) => T + (H - T - B) * (1 - (v - n.lo) / (n.hi - n.lo)) });
     });
     let X, xt;
     if (xy) {
-      const vs = xvals.concat(xr || []).filter((v) => v != null);
-      xt = nice(Math.min.apply(null, vs), Math.max.apply(null, vs), 8);
+      const vs = xvals.concat(xr || []).filter((v) => v != null && isFinite(v));
+      const xlo = vs.length ? Math.min.apply(null, vs) : 0;
+      const xhi = vs.length ? Math.max.apply(null, vs) : 1;
+      xt = nice(xlo, xhi, 8);
       X = (v) => L + (W - L - R) * ((v - xt.lo) / (xt.hi - xt.lo));
     } else X = (u) => L + (W - L - R) * ((u - 1) / 9);
 
@@ -297,7 +358,7 @@
         tip.append(el("b", null, exact ? "P" + near : "between P" + Math.floor(u) + " and P" + Math.min(10, Math.floor(u) + 1)));
         series.forEach((s) => {
           const row = el("div"); const d = el("i"); d.style.background = s.color;
-          row.append(d, el("span", null, s.m.label + "  " + fmt(s.vals[k], s.m.unit) + (s.rory ? "   Rory " + fmt(s.rory[k], s.m.unit) : "")));
+          row.append(d, el("span", null, s.m.label + "  " + fmt(s.vals[k], s.m.unit) + (s.rory ? "   " + cmpLabel + " " + fmt(s.rory[k], s.m.unit) : "")));
           tip.append(row);
         });
         tip.hidden = false;

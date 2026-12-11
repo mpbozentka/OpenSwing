@@ -146,22 +146,49 @@ def depth_guess(h, up, names, view, pos, height, handed):
     return D
 
 
+def _smooth(arr, win, poly=2):
+    """Savitzky-Golay filter along axis 0, guarding short clips."""
+    n = len(arr)
+    w = min(win, n if n % 2 == 1 else n - 1)
+    if w < 5 or w <= poly:
+        return arr
+    return savgol_filter(arr, w, poly, axis=0, mode="nearest")
+
+
+def _interp_weak_angle(ang_rad, strength, min_strength=2.5):
+    """Unwrap shaft angle and linearly interpolate weak/occluded frames (strength < min_strength) from strong neighbors."""
+    ang = np.unwrap(np.asarray(ang_rad, float))
+    if strength is None:
+        return ang
+    st = np.asarray(strength, float)
+    if len(st) != len(ang):
+        return ang
+    strong = np.isfinite(st) & (st >= min_strength) & np.isfinite(ang)
+    if strong.any() and not strong.all():
+        t = np.arange(len(ang))
+        ang = ang.copy()
+        ang[~strong] = np.interp(t[~strong], t[strong], ang[strong])
+    return ang
+
+
 def single_club(clip, view, vcfg, n):
     """Shaft direction from the one video, flat to the camera (its depth cannot be seen). None if not tracked."""
     try:
         c = json.loads((ROOT / "out" / clip / view / "club.json").read_text())
     except FileNotFoundError:
         return None
-    a = np.deg2rad(np.array(c["angle_deg"], float))[:n]
-    if len(a) < n:
+    raw_a = np.deg2rad(np.array(c["angle_deg"], float))[:n]
+    if len(raw_a) < n or n == 0:
         return None
+    st = np.array(c["strength"], float)[:n] if "strength" in c else None
+    a = _interp_weak_angle(raw_a, st)
     across, upv = vcfg["positive_x"] * np.cos(a), -np.sin(a)
     d = np.zeros((n, 3))
     if view == "face-on":
         d[:, 0], d[:, 1] = across, upv
     else:
         d[:, 2], d[:, 1] = across, upv
-    d = savgol_filter(d, 7, 2, axis=0, mode="nearest")
+    d = _smooth(d, 7)
     d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-6)
     return {"length_in": c.get("club_in", 37), "dir": np.round(d, 3).tolist(),
             "note": "Shaft direction from one video only, drawn flat to the camera."}
@@ -177,7 +204,7 @@ def run_single(cfg, view):
     height = cfg.get("height_in", 70)
     D = depth_guess(h, up, names, view, pos, height, cfg.get("handed", "right"))
     J = np.stack([h, up, D], axis=2) if view == "face-on" else np.stack([D, up, h], axis=2)
-    J = savgol_filter(J, 9, 2, axis=0, mode="nearest")
+    J = _smooth(J, 9)
     hold_lengths(J, names)
     n = len(J)
     out = {
@@ -203,8 +230,14 @@ def fuse_club(clip, cfg, vf, vd, lo, hi, w, n_fo):
         cd = json.loads((ROOT / "out" / clip / "down-the-line" / "club.json").read_text())
     except FileNotFoundError:
         return None
-    af = np.deg2rad(np.array(cf["angle_deg"]))[:n_fo]
-    ad_all = np.unwrap(np.deg2rad(np.array(cd["angle_deg"])))
+    af_raw = np.deg2rad(np.array(cf["angle_deg"], float))[:n_fo]
+    ad_raw = np.deg2rad(np.array(cd["angle_deg"], float))
+    if len(af_raw) < n_fo or len(ad_raw) == 0 or n_fo == 0:
+        return None
+    sf = np.array(cf["strength"], float)[:n_fo] if "strength" in cf else None
+    sd = np.array(cd["strength"], float) if "strength" in cd else None
+    af = _interp_weak_angle(af_raw, sf)
+    ad_all = _interp_weak_angle(ad_raw, sd)
     ad = ad_all[np.minimum(lo, len(ad_all) - 1)] * (1 - w) + ad_all[np.minimum(hi, len(ad_all) - 1)] * w
     ux, uy = vf["positive_x"] * np.cos(af), -np.sin(af)      # face on: toward target, up
     vz, vy = vd["positive_x"] * np.cos(ad), -np.sin(ad)      # down the line: toward ball, up
@@ -217,7 +250,7 @@ def fuse_club(clip, cfg, vf, vd, lo, hi, w, n_fo):
             a = max(0.15, float(np.hypot(v[0], v[1])))
             b = max(0.15, float(np.hypot(v[2], v[1])))
         d[f] = v
-    d = savgol_filter(d, 7, 2, axis=0, mode="nearest")
+    d = _smooth(d, 7)
     d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-6)
     return {"length_in": cf.get("club_in", 37), "dir": np.round(d, 3).tolist(),
             "note": "Shaft direction found in each video and merged. A guess where the club is hidden by the body or blurred."}
@@ -256,7 +289,7 @@ def run(marker_file):
     # height: face on leads; the two cameras rarely agree exactly, so lean 70/30
     y = 0.7 * y_fo + 0.3 * ydl
     J = np.stack([x, y, zf], axis=2)  # frames, joints, 3
-    J = savgol_filter(J, 9, 2, axis=0, mode="nearest")
+    J = _smooth(J, 9)
 
     hold_lengths(J, names)
     i = {n: k for k, n in enumerate(names)}

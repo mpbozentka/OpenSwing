@@ -34,9 +34,11 @@ def clean(xy, sc, body_h):
     T, K, _ = xy.shape
     out = xy.astype(float).copy()
     state = np.zeros((T, K), np.uint8)
+    if T == 0:
+        return out, state
     t = np.arange(T)
     for k in range(K):
-        ok = sc[:, k] >= CONF
+        ok = (sc[:, k] >= CONF) & np.isfinite(out[:, k]).all(axis=1)
         # glitch rejection: compare with a running median of the seen points
         if ok.sum() > 9:
             med = np.stack([np.interp(t, t[ok], out[ok, k, d]) for d in range(2)], 1)
@@ -53,9 +55,10 @@ def clean(xy, sc, body_h):
         nxt = np.minimum.accumulate(np.where(ok, t, 10**6)[::-1])[::-1]
         gap = nxt - prev - 1
         state[~ok, k] = np.where(gap[~ok] <= MAX_GAP, 1, 2)
-        win = 7 if T >= 7 else (T // 2) * 2 + 1
-        for d in range(2):
-            out[:, k, d] = savgol_filter(out[:, k, d], win, 2, mode="nearest")
+        win = min(7, T if T % 2 == 1 else T - 1)
+        if win >= 5:
+            for d in range(2):
+                out[:, k, d] = savgol_filter(out[:, k, d], win, 2, mode="nearest")
         out[state[:, k] == 2, k] = np.nan
     return out, state
 
@@ -83,31 +86,66 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("video"); ap.add_argument("out")
     ap.add_argument("--mode", default="performance")
+    ap.add_argument("--device", default="cpu", help="inference device (cpu, mps, cuda)")
+    ap.add_argument("--overlay", action="store_true", help="also write overlay_raw.mp4")
     a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     cap = cv2.VideoCapture(a.video)
-    fps = cap.get(cv2.CAP_PROP_FPS); W = int(cap.get(3)); H = int(cap.get(4))
-    model = BodyWithFeet(mode=a.mode, to_openpose=False, backend="onnxruntime", device="cpu")
-    raw, scs, t0 = [], [], time.time()
-    last_c = None
-    while True:
-        ok, f = cap.read()
-        if not ok: break
-        kp, sc = model(f)
-        if len(kp) == 0:
-            raw.append(np.full((26, 2), np.nan)); scs.append(np.zeros(26)); continue
-        # choose the golfer: nearest to last frame's golfer, else the biggest person
-        cents = np.nanmean(kp[:, :, :], axis=1)
-        if last_c is None:
-            size = [np.ptp(k[:, 1]) for k in kp]; pick = int(np.argmax(size))
-        else:
-            pick = int(np.argmin(np.linalg.norm(cents - last_c, axis=1)))
-        last_c = cents[pick]
-        raw.append(kp[pick]); scs.append(sc[pick])
-    cap.release()
+    try:
+        if not cap.isOpened():
+            sys.exit(f"Could not open video: {a.video}")
+        fps = cap.get(cv2.CAP_PROP_FPS); W = int(cap.get(3)); H = int(cap.get(4))
+        total_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        model = BodyWithFeet(mode=a.mode, to_openpose=False, backend="onnxruntime", device=a.device)
+        raw, scs, t0 = [], [], time.time()
+        anchor_c, anchor_h = None, None
+        frame_idx = 0
+        while True:
+            ok, f = cap.read()
+            if not ok: break
+            frame_idx += 1
+            kp, sc = model(f)
+            if len(kp) == 0:
+                raw.append(np.full((26, 2), np.nan)); scs.append(np.zeros(26))
+            else:
+                # Choose the golfer: anchor to centroid + height so bystanders cannot hijack tracking
+                cents = np.nanmean(kp[:, :, :], axis=1)
+                sizes = np.array([float(np.nanmax(k[:, 1]) - np.nanmin(k[:, 1])) for k in kp])
+                if anchor_c is None:
+                    pick = int(np.argmax(sizes))
+                    anchor_c = cents[pick].copy()
+                    anchor_h = max(float(sizes[pick]), 1.0)
+                    raw.append(kp[pick]); scs.append(sc[pick])
+                else:
+                    dists = np.linalg.norm(cents - anchor_c, axis=1)
+                    max_jump = max(0.35 * anchor_h, 25.0)
+                    valid = np.where(dists <= max_jump)[0]
+                    if len(valid) > 0:
+                        # Among candidates near the anchor, prefer closest centroid and matching height
+                        cost = dists[valid] + 0.25 * np.abs(sizes[valid] - anchor_h)
+                        pick = int(valid[int(np.argmin(cost))])
+                        anchor_c = 0.5 * anchor_c + 0.5 * cents[pick]
+                        anchor_h = 0.9 * anchor_h + 0.1 * max(float(sizes[pick]), 1.0)
+                        raw.append(kp[pick]); scs.append(sc[pick])
+                    else:
+                        # Sudden far-away jump (e.g. golfer missed, bystander detected): keep anchor intact
+                        raw.append(np.full((26, 2), np.nan)); scs.append(np.zeros(26))
+            if frame_idx % 25 == 0:
+                print(f"PROGRESS {frame_idx}/{max(total_est, frame_idx)}", flush=True)
+    finally:
+        cap.release()
+    if len(raw) == 0:
+        sys.exit(f"Video has no readable frames: {a.video}")
     raw = np.array(raw, float); scs = np.array(scs, float); T = len(raw)
+    print(f"PROGRESS {T}/{T}", flush=True)
     secs = time.time() - t0
-    body_h = float(np.nanmedian(np.nanmax(raw[:, :, 1], 1) - np.nanmin(raw[:, :, 1], 1)))
+    valid_h = ~np.isnan(raw[:, :, 1]).all(axis=1)
+    if valid_h.any():
+        body_h = float(np.nanmedian(np.nanmax(raw[valid_h, :, 1], 1) - np.nanmin(raw[valid_h, :, 1], 1)))
+    else:
+        body_h = np.nan
+    if not np.isfinite(body_h) or body_h <= 0:
+        body_h = max(float(H) * 0.5, 1.0)
     raw_f = np.nan_to_num(raw)
     cl, state = clean(raw_f, scs, body_h)
     np.savez_compressed(out / "points.npz", raw=raw, scores=scs, clean=cl, state=state, names=NAMES, fps=fps, size=(W, H))
@@ -129,20 +167,25 @@ def main():
     # bone-length steadiness: how much each arm bone's on-screen length jitters frame to frame (glitch signal)
     for a_, b_ in [("l_shoulder","l_elbow"),("l_elbow","l_wrist"),("r_shoulder","r_elbow"),("r_elbow","r_wrist")]:
         L = np.linalg.norm(cl[:, IDX[a_]] - cl[:, IDX[b_]], axis=1)
-        rep.setdefault("max_one_frame_jump_pct_body", {})[f"{a_}-{b_}"] = round(float(np.nanmax(np.abs(np.diff(L))) / body_h * 100), 1)
+        dL = np.abs(np.diff(L)) if len(L) >= 2 else np.array([])
+        val = round(float(np.nanmax(dL) / body_h * 100), 1) if len(dL) and np.isfinite(dL).any() else 0.0
+        rep.setdefault("max_one_frame_jump_pct_body", {})[f"{a_}-{b_}"] = val
     (out / "report.json").write_text(json.dumps(rep, indent=1))
 
-    cap = cv2.VideoCapture(a.video)
-    vw = cv2.VideoWriter(str(out / "overlay_raw.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
-    scale = H / 1080
-    for i in range(T):
-        ok, f = cap.read()
-        if not ok: break
-        f = (f * 0.75).astype(np.uint8)
-        draw(f, np.nan_to_num(cl[i]), state[i], scale)
-        cv2.putText(f, f"FRAME {i+1} / {T}", (24, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.8 * scale, (255, 255, 255), 2, cv2.LINE_AA)
-        vw.write(f)
-    vw.release(); cap.release()
+    if a.overlay:
+        cap = cv2.VideoCapture(a.video)
+        vw = cv2.VideoWriter(str(out / "overlay_raw.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
+        try:
+            scale = H / 1080
+            for i in range(T):
+                ok, f = cap.read()
+                if not ok: break
+                f = (f * 0.75).astype(np.uint8)
+                draw(f, np.nan_to_num(cl[i]), state[i], scale)
+                cv2.putText(f, f"FRAME {i+1} / {T}", (24, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.8 * scale, (255, 255, 255), 2, cv2.LINE_AA)
+                vw.write(f)
+        finally:
+            vw.release(); cap.release()
     print(json.dumps({k: v for k, v in rep.items() if k not in ("per_point",)}, indent=1))
 
 if __name__ == "__main__":

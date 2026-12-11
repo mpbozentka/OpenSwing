@@ -72,29 +72,54 @@ def measure(cfg, names, xy, cam, ipp, check=False):
     lead = "l" if cfg.get("handed", "right") == "right" else "r"
     sign = v["positive_x"]
     pos = v["positions"]
+    f1 = min(pos["P1"], len(xy) - 1)
+    M1 = cam[min(f1, len(cam) - 1)]
+    pts1 = np.nan_to_num(np.array(xy[f1], float)) @ M1[:, :2].T + M1[:, 2]
+    w0 = max(1.0, abs(float(pts1[I["l_hip"], 0] - pts1[I["r_hip"], 0])))
+
     cap = cv2.VideoCapture(str(ROOT / "clips" / clip / "face-on.mp4"))
     frames = {}
-    for p, f in pos.items():
-        cap.set(cv2.CAP_PROP_POS_FRAMES, f)
-        ok, fr = cap.read()
-        # shift the picture so the camera's movement is gone and every frame lines up with address
-        M = cam[min(f, len(cam) - 1)]
-        fr = cv2.warpAffine(fr, M, (fr.shape[1], fr.shape[0]))
-        pts = np.nan_to_num(np.array(xy[f], float)) @ M[:, :2].T + M[:, 2]
-        w0 = abs(pts[I["l_hip"], 0] - pts[I["r_hip"], 0]) if p == "P1" else w0
-        labimg = cv2.cvtColor(cv2.GaussianBlur(fr, (5, 5), 0), cv2.COLOR_BGR2LAB)
-        frames[p] = body_mask(fr, pts, I, w0), fr, labimg
-    f1 = pos["P1"]
-    hip, knee, other = (np.array(xy[f1][I[lead + n]]) for n in ("_hip", "_knee", "_hip"))
-    trail_hip = np.array(xy[f1][I[("r" if lead == "l" else "l") + "_hip"]])
-    width = abs(hip[0] - trail_hip[0])
-    rows = np.linspace(hip[1] + 0.05 * (knee[1] - hip[1]), hip[1] + 0.5 * (knee[1] - hip[1]), 12).astype(int)
+    try:
+        if cap.isOpened():
+            for p, f in pos.items():
+                f_clamped = min(f, len(xy) - 1)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, f_clamped)
+                ok, fr = cap.read()
+                if not ok or fr is None:
+                    continue
+                # shift the picture so the camera's movement is gone and every frame lines up with address
+                M = cam[min(f_clamped, len(cam) - 1)]
+                fr = cv2.warpAffine(fr, M, (fr.shape[1], fr.shape[0]))
+                pts = np.nan_to_num(np.array(xy[f_clamped], float)) @ M[:, :2].T + M[:, 2]
+                labimg = cv2.cvtColor(cv2.GaussianBlur(fr, (5, 5), 0), cv2.COLOR_BGR2LAB)
+                frames[p] = body_mask(fr, pts, I, w0), fr, labimg
+    finally:
+        cap.release()
+
     out = {"clip": clip, "what": "outside edge of the lead hip, belt to mid thigh, sideways from address", "unit": "in", "at": {}, "rows_used": {}}
+    if "P1" not in frames:
+        for p in pos:
+            out["at"][p] = None
+            out["rows_used"][p] = 0
+        (out_dir / "hipline.json").write_text(json.dumps(out, indent=1))
+        return out
+
+    hip = pts1[I[lead + "_hip"]]
+    knee = pts1[I[lead + "_knee"]]
+    trail_hip = pts1[I[("r" if lead == "l" else "l") + "_hip"]]
+    width = max(1.0, abs(float(hip[0] - trail_hip[0])))
+    frame_h = frames["P1"][1].shape[0]
+    rows = np.linspace(hip[1] + 0.05 * (knee[1] - hip[1]), hip[1] + 0.5 * (knee[1] - hip[1]), 12).astype(int)
+    rows = np.clip(rows, 0, frame_h - 1)
     edges = {}
     for p, f in pos.items():
-        M = cam[min(f, len(cam) - 1)]
-        h = M[:, :2] @ np.array(xy[f][I[lead + "_hip"]]) + M[:, 2]
-        k = M[:, :2] @ np.array(xy[f][I[lead + "_knee"]]) + M[:, 2]
+        if p not in frames:
+            edges[p] = [None] * len(rows)
+            continue
+        f_clamped = min(f, len(xy) - 1)
+        M = cam[min(f_clamped, len(cam) - 1)]
+        h = M[:, :2] @ np.nan_to_num(np.array(xy[f_clamped][I[lead + "_hip"]], float)) + M[:, 2]
+        k = M[:, :2] @ np.nan_to_num(np.array(xy[f_clamped][I[lead + "_knee"]], float)) + M[:, 2]
         ex = []
         for y in rows:
             t = (y - h[1]) / max(k[1] - h[1], 1)
@@ -109,6 +134,8 @@ def measure(cfg, names, xy, cam, ipp, check=False):
     (out_dir / "hipline.json").write_text(json.dumps(out, indent=1))
     if check:
         for p in ("P1", "P7"):
+            if p not in frames or p not in edges:
+                continue
             img = frames[p][1].copy()
             for y, b, e in zip(rows, base, edges[p]):
                 if b is not None:
@@ -117,7 +144,9 @@ def measure(cfg, names, xy, cam, ipp, check=False):
                     cv2.circle(img, (int(e), int(y)), 3, (0, 221, 255), -1)
             y0, y1 = int(max(0, hip[1] - 2.2 * width)), int(min(img.shape[0], knee[1] + 1.2 * width))
             x0, x1 = int(max(0, hip[0] - 3 * width)), int(min(img.shape[1], hip[0] + 3 * width))
-            cv2.imwrite(str(out_dir / f"hipline-check-{p}.jpg"), img[y0:y1, x0:x1])
+            crop = img[y0:y1, x0:x1]
+            if crop.size > 0:
+                cv2.imwrite(str(out_dir / f"hipline-check-{p}.jpg"), crop)
 
     return out
 

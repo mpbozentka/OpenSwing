@@ -1,4 +1,4 @@
-// 3D avatar for the Lab viewer. Reads out/<clip>/avatar3d.json (made by lab/fuse3d.py)
+// 3D avatar for the OpenSwing viewer. Reads out/<clip>/avatar3d.json (made by lab/fuse3d.py)
 // and draws a toned grey body you can spin around. Units are inches:
 // x to the target, y up, z to the ball.
 import * as THREE from "./vendor/three.module.min.js";
@@ -6,7 +6,9 @@ import * as THREE from "./vendor/three.module.min.js";
 const V = (a) => new THREE.Vector3(a[0], a[1], a[2]);
 const Yax = new THREE.Vector3(0, 1, 0);
 const store = {};          // path -> "loading" | "missing" | data
+const fetchGen = {};       // path -> monotonic fetch generation for invalidation safety
 let cur = null;            // data being shown
+let curPath = null;        // path that cur was loaded from
 let built = null;          // scene objects
 let lastView = null, lastRow = -1;
 
@@ -49,7 +51,7 @@ function render() {
   renderer.render(scene, camera);
 }
 
-// studio: a dark room that matches the rest of the Lab. The floor is a measuring grid in feet,
+// studio: a dark room that matches the rest of OpenSwing. The floor is a measuring grid in feet,
 // with the target line in yellow, and it fades into the dark so the body is the only bright thing.
 const BG = 0x0d0e0c;
 let targetLine = null;
@@ -190,6 +192,22 @@ for (let r = 0; r < NR; r++) {
 
 const STEEL = new THREE.MeshStandardMaterial({ color: 0xd5d7dc, roughness: 0.25, metalness: 0.85 });
 const GRIP = new THREE.MeshStandardMaterial({ color: 0x2a2b2f, roughness: 0.85 });
+const GHOST = new THREE.MeshStandardMaterial({ color: 0x6fc3ff, roughness: 0.5, transparent: true, opacity: 0.38, depthWrite: false });
+const SHARED_MATS = new Set([SKIN, GLOVE, SHOE, DOT, STEEL, GRIP, GHOST]);
+
+// Dispose geometries (and any non-shared materials) inside a group to avoid GPU memory leaks.
+function disposeGroup(group) {
+  if (!group) return;
+  group.traverse((obj) => {
+    if (obj.geometry && typeof obj.geometry.dispose === "function") obj.geometry.dispose();
+    if (obj.material) {
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        if (m && !SHARED_MATS.has(m) && typeof m.dispose === "function") m.dispose();
+      }
+    }
+  });
+}
 
 function build(data) {
   const g = new THREE.Group();
@@ -254,98 +272,139 @@ function build(data) {
 }
 
 const tA = new THREE.Vector3(), tB = new THREE.Vector3(), tC = new THREE.Vector3();
+const _aimX = new THREE.Vector3(), _aimZ = new THREE.Vector3();
+const _hipL = new THREE.Vector3(), _hipR = new THREE.Vector3(), _shL = new THREE.Vector3(), _shR = new THREE.Vector3();
+const _pelvis = new THREE.Vector3(), _neck = new THREE.Vector3(), _spine = new THREE.Vector3(), _U = new THREE.Vector3();
+const _Lh = new THREE.Vector3(), _Ls = new THREE.Vector3();
+const _fc = new THREE.Vector3(), _fL = new THREE.Vector3(), _fF = new THREE.Vector3();
+const _hipF = new THREE.Vector3(), _chestF = new THREE.Vector3();
+const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3(), _v4 = new THREE.Vector3();
+const _top = new THREE.Vector3(), _up = new THREE.Vector3(), _headC = new THREE.Vector3(), _fwd = new THREE.Vector3(), _left = new THREE.Vector3();
+const _reachL = new THREE.Vector3(), _reachR = new THREE.Vector3(), _mid = new THREE.Vector3(), _cd = new THREE.Vector3();
+const _at = new THREE.Vector3(), _toW = new THREE.Vector3(), _handY = new THREE.Vector3(), _handZ = new THREE.Vector3();
+const _heel = new THREE.Vector3(), _toe = new THREE.Vector3(), _shoeD = new THREE.Vector3();
 const basis = new THREE.Matrix4();
+
+function setP(dst, fr, idx) {
+  const a = fr[idx];
+  return dst.set(a[0], a[1], a[2]);
+}
+
 // turn a part so its length runs along dir and its front faces ref as nearly as it can
 function aim(obj, dir, ref) {
-  const z = ref.clone().addScaledVector(dir, -ref.dot(dir));
-  if (z.lengthSq() < 1e-4) { z.set(0, 0, 1).addScaledVector(dir, -dir.z); if (z.lengthSq() < 1e-4) z.set(1, 0, 0); }
-  z.normalize();
-  basis.makeBasis(dir.clone().cross(z), dir, z); obj.quaternion.setFromRotationMatrix(basis);
+  _aimZ.copy(ref).addScaledVector(dir, -ref.dot(dir));
+  if (_aimZ.lengthSq() < 1e-4) { _aimZ.set(0, 0, 1).addScaledVector(dir, -dir.z); if (_aimZ.lengthSq() < 1e-4) _aimZ.set(1, 0, 0); }
+  _aimZ.normalize();
+  _aimX.crossVectors(dir, _aimZ);
+  basis.makeBasis(_aimX, dir, _aimZ); obj.quaternion.setFromRotationMatrix(basis);
 }
 function pose(o, fr, clubDir) {
-  const P = (s) => V(fr[o.n[s]]), k = o.k;
+  const k = o.k, n = o.n;
   // torso frame: U up the spine, L to the golfer's left, F out of the chest
-  const hipL = P("l_hip"), hipR = P("r_hip"), shL = P("l_shoulder"), shR = P("r_shoulder");
-  const pelvis = hipL.clone().add(hipR).multiplyScalar(0.5), neck = P("neck");
-  const spine = neck.clone().sub(pelvis), U = spine.clone().normalize();
-  const side = (v) => v.addScaledVector(U, -v.dot(U)).normalize();
-  const Lh = side(hipL.clone().sub(hipR)), Ls = side(shL.clone().sub(shR));
-  const frame = (u) => {
+  setP(_hipL, fr, n.l_hip); setP(_hipR, fr, n.r_hip);
+  setP(_shL, fr, n.l_shoulder); setP(_shR, fr, n.r_shoulder);
+  _pelvis.addVectors(_hipL, _hipR).multiplyScalar(0.5);
+  setP(_neck, fr, n.neck);
+  _spine.subVectors(_neck, _pelvis);
+  _U.copy(_spine).normalize();
+  const side = (v) => v.addScaledVector(_U, -v.dot(_U)).normalize();
+  side(_Lh.subVectors(_hipL, _hipR));
+  side(_Ls.subVectors(_shL, _shR));
+  const evalFrame = (u) => {
     const t = Math.min(1, Math.max(0, u)), w = t * t * (3 - 2 * t);
-    const L = side(Lh.clone().lerp(Ls, w));
-    return { c: pelvis.clone().addScaledVector(spine, u), L, F: L.clone().cross(U) };
+    _fL.copy(_Lh).lerp(_Ls, w);
+    side(_fL);
+    _fc.copy(_pelvis).addScaledVector(_spine, u);
+    _fF.crossVectors(_fL, _U);
   };
-  const hipF = frame(0).F, chestF = frame(1).F;
+  evalFrame(0); _hipF.copy(_fF);
+  evalFrame(1); _chestF.copy(_fF);
   for (const [m, a, b, prof] of o.limbs) {
-    const pa = P(a), d = P(b).sub(pa).normalize();
-    m.position.copy(pa);
-    let ref = hipF;                                        // legs: kneecap faces where the hips face
+    setP(_v1, fr, n[a]); setP(_v2, fr, n[b]);
+    _v3.subVectors(_v2, _v1).normalize();
+    m.position.copy(_v1);
+    let ref = _hipF;                                       // legs: kneecap faces where the hips face
     if (prof === "upperArm") {                             // biceps sits inside the bend of the elbow
-      const bend = P(a.slice(0, 2) + "wrist").sub(P(b)).normalize();
-      ref = bend.addScaledVector(d, -bend.dot(d)).multiplyScalar(1.5).add(chestF);
-    } else if (prof === "foreArm") ref = chestF;
-    aim(m, d, ref);
+      setP(_v4, fr, n[a.slice(0, 2) + "wrist"]).sub(_v2).normalize();
+      _v4.addScaledVector(_v3, -_v4.dot(_v3)).multiplyScalar(1.5).add(_chestF);
+      ref = _v4;
+    } else if (prof === "foreArm") ref = _chestF;
+    aim(m, _v3, ref);
   }
-  for (const [b, j] of o.balls) b.position.copy(P(j));
+  for (const [b, j] of o.balls) b.position.copy(setP(_v1, fr, n[j]));
   const pos = o.torso.geometry.attributes.position;
-  RING.forEach((ring, r) => {
-    const fm = frame(ring.u);
+  for (let r = 0; r < NR; r++) {
+    const ring = RING[r], pts = ring.pts, base = r * SEG;
+    evalFrame(ring.u);
     for (let s = 0; s < SEG; s++) {
-      tA.copy(fm.c).addScaledVector(fm.L, ring.pts[s][0] * k).addScaledVector(fm.F, ring.pts[s][1] * k);
-      pos.setXYZ(r * SEG + s, tA.x, tA.y, tA.z);
+      tA.copy(_fc).addScaledVector(_fL, pts[s][0] * k).addScaledVector(_fF, pts[s][1] * k);
+      pos.setXYZ(base + s, tA.x, tA.y, tA.z);
     }
-  });
+  }
   pos.needsUpdate = true; o.torso.geometry.computeVertexNormals();
   // head
-  const top = P("head"), hd = top.distanceTo(neck), up = top.clone().sub(neck).normalize();
+  setP(_top, fr, n.head);
+  const hd = _top.distanceTo(_neck);
+  _up.subVectors(_top, _neck).normalize();
   const rx = hd * 0.27, ry = hd * 0.34, rz = hd * 0.31;
-  const c = top.clone().addScaledVector(up, -ry);
-  let fwd = P("nose").sub(c); fwd.addScaledVector(up, -fwd.dot(up));
-  if (fwd.length() < 0.5) fwd = chestF.clone();
-  fwd.normalize();
-  const left = up.clone().cross(fwd).normalize();
-  basis.makeBasis(left, up, fwd); o.head.quaternion.setFromRotationMatrix(basis); o.head.position.copy(c);
+  _headC.copy(_top).addScaledVector(_up, -ry);
+  setP(_fwd, fr, n.nose).sub(_headC); _fwd.addScaledVector(_up, -_fwd.dot(_up));
+  if (_fwd.length() < 0.5) _fwd.copy(_chestF);
+  _fwd.normalize();
+  _left.crossVectors(_up, _fwd).normalize();
+  basis.makeBasis(_left, _up, _fwd); o.head.quaternion.setFromRotationMatrix(basis); o.head.position.copy(_headC);
   o.skull.scale.set(rx, ry, rz);
   o.jaw.scale.set(rx * 0.78, ry * 0.7, rz * 0.8); o.jaw.position.set(0, -ry * 0.45, rz * 0.2);
   o.cap.scale.set(rx * 1.07, ry * 1.07, rz * 1.07); o.cap.position.set(0, ry * 0.1, 0);
   o.brim.scale.set(rx * 0.9, 1, rz * 0.95); o.brim.position.set(0, ry * 0.2, rz * 0.85); o.brim.rotation.x = 0.12;
-  o.neck.position.copy(neck).addScaledVector(up, -hd * 0.08);
-  o.neck.quaternion.setFromUnitVectors(Yax, up); o.neck.scale.set(1, hd * 0.55, 1);
+  o.neck.position.copy(_neck).addScaledVector(_up, -hd * 0.08);
+  o.neck.quaternion.setFromUnitVectors(Yax, _up); o.neck.scale.set(1, hd * 0.55, 1);
   // grip: both hands sit on the club, lead hand nearer the butt end
-  const reach = {};
-  for (const s of ["l_", "r_"]) { const w = P(s + "wrist"); reach[s] = w.clone().add(w.clone().sub(P(s + "elbow")).normalize().multiplyScalar(1.9 * k)); }
-  const mid = reach.l_.clone().add(reach.r_).multiplyScalar(0.5);
-  let cd = clubDir ? V(clubDir).normalize() : null;
-  if (!cd) { cd = mid.clone().sub(pelvis).cross(Yax); if (cd.lengthSq() < 1e-4) cd.set(1, 0, 0); cd.normalize(); }
+  setP(_v1, fr, n.l_wrist); setP(_v2, fr, n.l_elbow);
+  _reachL.copy(_v1).add(_v3.subVectors(_v1, _v2).normalize().multiplyScalar(1.9 * k));
+  setP(_v1, fr, n.r_wrist); setP(_v2, fr, n.r_elbow);
+  _reachR.copy(_v1).add(_v3.subVectors(_v1, _v2).normalize().multiplyScalar(1.9 * k));
+  _mid.addVectors(_reachL, _reachR).multiplyScalar(0.5);
+  if (clubDir) {
+    _cd.set(clubDir[0], clubDir[1], clubDir[2]).normalize();
+  } else {
+    _cd.subVectors(_mid, _pelvis).cross(Yax);
+    if (_cd.lengthSq() < 1e-4) _cd.set(1, 0, 0);
+    _cd.normalize();
+  }
   for (const [h, s] of o.hands) {
-    const at = mid.clone().addScaledVector(cd, (s === o.lead ? -1.6 : 1.6) * k);
-    const toWrist = P(s + "wrist").sub(at);
-    h.position.copy(at);
-    const y = toWrist.addScaledVector(cd, -toWrist.dot(cd)); if (y.lengthSq() < 1e-4) y.copy(Yax); y.normalize();
-    basis.makeBasis(cd, y, cd.clone().cross(y)); h.quaternion.setFromRotationMatrix(basis);
+    _at.copy(_mid).addScaledVector(_cd, (s === o.lead ? -1.6 : 1.6) * k);
+    setP(_toW, fr, n[s + "wrist"]).sub(_at);
+    h.position.copy(_at);
+    _handY.copy(_toW).addScaledVector(_cd, -_toW.dot(_cd));
+    if (_handY.lengthSq() < 1e-4) _handY.copy(Yax);
+    _handY.normalize();
+    _handZ.crossVectors(_cd, _handY);
+    basis.makeBasis(_cd, _handY, _handZ); h.quaternion.setFromRotationMatrix(basis);
   }
   if (o.club) {
-    o.club.position.copy(mid).addScaledVector(cd, -4.2 * k);
-    aim(o.club, cd, mid.clone().sub(pelvis));
+    o.club.position.copy(_mid).addScaledVector(_cd, -4.2 * k);
+    _v1.subVectors(_mid, _pelvis);
+    aim(o.club, _cd, _v1);
     // the flat cameras can leave the hands a little low: never push the head through the ground
-    const drop = -cd.y * o.clubLen;
+    const drop = -_cd.y * o.clubLen;
     o.club.scale.y = drop > 1 ? Math.max(0.7, Math.min(1, (o.club.position.y - 1.2 * k) / drop)) : 1;
   }
   // shoes from heel to toe, soles on the ground
   for (const [sh, s] of o.shoes) {
-    const heel = P(s + "heel"), toe = P(s + "big_toe"), ank = P(s + "ankle");
-    let d = toe.clone().sub(heel); d.y *= 0.5;
-    const L = Math.min(11 * k, Math.max(d.length(), 8 * k)); d.normalize();
-    const sideV = tB.copy(Yax).cross(d).normalize(), upV = tC.copy(d).cross(sideV).normalize();
-    basis.makeBasis(sideV, upV, d); sh.quaternion.setFromRotationMatrix(basis);
+    setP(_heel, fr, n[s + "heel"]); setP(_toe, fr, n[s + "big_toe"]);
+    _shoeD.subVectors(_toe, _heel); _shoeD.y *= 0.5;
+    const L = Math.min(11 * k, Math.max(_shoeD.length(), 8 * k)); _shoeD.normalize();
+    tB.crossVectors(Yax, _shoeD).normalize(); tC.crossVectors(_shoeD, tB).normalize();
+    basis.makeBasis(tB, tC, _shoeD); sh.quaternion.setFromRotationMatrix(basis);
     sh.scale.set(2.1 * k, 1.8 * k, L * 0.5 + 0.8 * k);
-    sh.position.copy(heel).addScaledVector(d, L * 0.45).setY(Math.max(1.7 * k, Math.min(heel.y, toe.y) + 1.7 * k));
+    sh.position.copy(_heel).addScaledVector(_shoeD, L * 0.45).setY(Math.max(1.7 * k, Math.min(_heel.y, _toe.y) + 1.7 * k));
   }
   for (const [d, j] of o.dots) {
     // sit the marker on the skin facing the camera, like stick-on tracking dots
-    const p = P(j); tA.copy(camera.position); if (scene.scale.x < 0) tA.x = -tA.x;   // camera in the (maybe flipped) body's own frame
-    tA.sub(p).normalize();
-    d.position.copy(p).addScaledVector(tA, (j.includes("hip") ? 4.4 : j.includes("shoulder") ? 2.7 : j.includes("knee") ? 2.3 : 1.7) * k);
+    setP(_v1, fr, n[j]); tA.copy(camera.position); if (scene.scale.x < 0) tA.x = -tA.x;   // camera in the (maybe flipped) body's own frame
+    tA.sub(_v1).normalize();
+    d.position.copy(_v1).addScaledVector(tA, (j.includes("hip") ? 4.4 : j.includes("shoulder") ? 2.7 : j.includes("knee") ? 2.3 : 1.7) * k);
   }
 }
 
@@ -354,7 +413,12 @@ function pose(o, fr, clubDir) {
 const TRAIL = { mesh: null, n: 0, key: "" };
 const C_BACK = new THREE.Color(0x4fb3ff), C_DOWN = new THREE.Color(0xff6b5e), C_THRU = new THREE.Color(0xc9c7bd);
 function buildTrail(data) {
-  if (TRAIL.mesh) { scene.remove(TRAIL.mesh); TRAIL.mesh.geometry.dispose(); }
+  if (TRAIL.mesh) {
+    scene.remove(TRAIL.mesh);
+    if (TRAIL.mesh.geometry) TRAIL.mesh.geometry.dispose();
+    if (TRAIL.mesh.material) TRAIL.mesh.material.dispose();
+    TRAIL.mesh = null;
+  }
   const n = data.frames.length, k = (data.height_in || 70) / 70;
   const mesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.42 * k, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffffff }), n);
   const li = data.names.indexOf("l_wrist"), ri = data.names.indexOf("r_wrist"), m4 = new THREE.Matrix4();
@@ -425,8 +489,8 @@ for (const ev of ["pointerdown", "keydown"]) viewPick.addEventListener(ev, (e) =
 viewBar.appendChild(oneNote);
 viewBar.appendChild(viewPick);
 const roryBtn = document.createElement("button");
-roryBtn.className = "tg rory3d"; roryBtn.id = "btnRory3d"; roryBtn.textContent = "Overlay Rory"; roryBtn.hidden = true;
-roryBtn.title = "Draw Rory see-through on top, the same height, matched P position to P position, turned to the same hand (R)";
+roryBtn.className = "tg rory3d"; roryBtn.id = "btnRory3d"; roryBtn.textContent = "Overlay comparison"; roryBtn.hidden = true;
+roryBtn.title = "Draw comparison swing see-through on top, the same height, matched P position to P position, turned to the same hand (R)";
 roryBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
 roryBtn.addEventListener("click", (e) => { e.stopPropagation(); const M = window.MotionLab; if (M) { M.state.ghost = !M.state.ghost; M.render(); } });
 viewBar.appendChild(roryBtn);
@@ -480,14 +544,15 @@ function applyFlip() {
 function refresh() { if (cur && built && lastRow >= 0) pose(built, cur.frames[lastRow], cur.club ? cur.club.dir[lastRow] : null); render(); }
 if ("ResizeObserver" in window) new ResizeObserver(() => { resize(); render(); }).observe(stage);
 
-// ---------- a second golfer drawn see-through on top (Rory), for comparing in 3D ----------
-const GHOST = new THREE.MeshStandardMaterial({ color: 0x6fc3ff, roughness: 0.5, transparent: true, opacity: 0.38, depthWrite: false });
+// ---------- a second golfer drawn see-through on top, for comparing in 3D ----------
 const ghost = { path: null, data: null, o: null };
 // +1 when the body's front (left shoulder x up) faces +z, -1 when the points are a mirror image of that
 function chirality(d, row) {
-  const fr = d.frames[row || 0], n = (s) => fr[d.names.indexOf(s)];
-  const L = V(n("l_shoulder")).sub(V(n("r_shoulder"))).add(V(n("l_hip")).sub(V(n("r_hip"))));
-  return L.cross(Yax).z >= 0 ? 1 : -1;
+  const fr = d.frames[row || 0];
+  setP(_v1, fr, d.names.indexOf("l_shoulder")).sub(setP(_v2, fr, d.names.indexOf("r_shoulder")));
+  setP(_v3, fr, d.names.indexOf("l_hip")).sub(setP(_v4, fr, d.names.indexOf("r_hip")));
+  _v1.add(_v3).cross(Yax);
+  return _v1.z >= 0 ? 1 : -1;
 }
 function setGhost(path, row, o) {
   if (!path) { if (ghost.o) ghost.o.g.visible = false; return false; }
@@ -495,7 +560,7 @@ function setGhost(path, row, o) {
   if (!d) { window.Avatar3D.want(path, true); return false; }
   if (d === "loading" || d === "missing") return false;
   if (ghost.path !== path) {
-    if (ghost.o) scene.remove(ghost.o.g);
+    if (ghost.o) { scene.remove(ghost.o.g); disposeGroup(ghost.o.g); ghost.o = null; }
     const g = build(d);
     g.g.traverse((m) => { if (m.isMesh) { m.material = GHOST; m.castShadow = false; } });
     for (const [dot] of g.dots) dot.visible = false;
@@ -521,8 +586,8 @@ window.Avatar3D = {
     if (justLoad && s) return s !== "loading" && s !== "missing";
     if (s && s !== "loading" && s !== "missing") {
       if (cur !== s) {
-        if (built) scene.remove(built.g);
-        cur = s; built = build(s); scene.add(built.g); lastRow = -1;
+        if (built) { scene.remove(built.g); disposeGroup(built.g); built = null; }
+        cur = s; curPath = path; built = build(s); scene.add(built.g); lastRow = -1;
         fillPick(s.single || null);
         canvas.style.cursor = s.single ? "default" : "grab";
         if (s.single) { lastView = s.single; snap(s.single); }
@@ -533,13 +598,42 @@ window.Avatar3D = {
       return true;
     }
     if (!s) {
+      const gen = (fetchGen[path] = (fetchGen[path] || 0) + 1);
       store[path] = "loading";
       fetch("/" + path, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).catch(() => null).then((d) => {
+        if (fetchGen[path] !== gen) return;
         store[path] = d || "missing";
         window.dispatchEvent(new Event("avatar3d"));
       });
     }
     return false;
+  },
+  // Drop cached 3D data and GPU resources for a path so rebuilt avatar3d.json reloads immediately
+  invalidate(path) {
+    if (!path) return;
+    fetchGen[path] = (fetchGen[path] || 0) + 1;
+    delete store[path];
+    if (curPath === path) {
+      if (built) { scene.remove(built.g); disposeGroup(built.g); }
+      if (TRAIL.mesh) {
+        scene.remove(TRAIL.mesh);
+        if (TRAIL.mesh.geometry) TRAIL.mesh.geometry.dispose();
+        if (TRAIL.mesh.material) TRAIL.mesh.material.dispose();
+        TRAIL.mesh = null; TRAIL.n = 0; TRAIL.key = "";
+      }
+      cur = null; curPath = null; built = null; lastRow = -1;
+    }
+    if (ghost.path === path) {
+      if (ghost.o) { scene.remove(ghost.o.g); disposeGroup(ghost.o.g); }
+      ghost.path = null; ghost.data = null; ghost.o = null;
+    }
+    window.dispatchEvent(new Event("avatar3d"));
+  },
+  status(path) {
+    const s = store[path];
+    if (!s) return "idle";
+    if (s === "loading" || s === "missing") return s;
+    return "ready";
   },
   // on: show the 3D body; split: on the right half of the stage, with the video on the left
   show(on, split) {

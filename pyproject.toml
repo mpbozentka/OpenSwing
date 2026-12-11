@@ -1,5 +1,5 @@
 [project]
-name = "motion-lab"
+name = "openswing"
 version = "0.1.0"
 description = "Free golf swing tracking, measuring and 3D viewer from ordinary video"
 readme = "README.md"
@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.scripts]
-motion-lab = "motion_lab:main"
+openswing = "openswing:main"
 
 [build-system]
 requires = ["uv_build>=0.12.19,<0.13.0"]

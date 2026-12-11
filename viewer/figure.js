@@ -9,8 +9,22 @@
   const isNum = (v) => typeof v === "number" && isFinite(v);
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   function rgba(hex, a) {
-    const n = parseInt(hex.slice(1), 16);
-    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+    const alpha = isNum(a) ? clamp(a, 0, 1) : 1;
+    if (typeof hex !== "string") return "rgba(245,197,24," + alpha + ")";
+    const s = hex.trim();
+    let m = /^#([0-9a-f]{6})$/i.exec(s);
+    if (m) {
+      const n = parseInt(m[1], 16);
+      return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + alpha + ")";
+    }
+    m = /^#([0-9a-f]{3})$/i.exec(s);
+    if (m) {
+      const h = m[1];
+      return "rgba(" + parseInt(h[0] + h[0], 16) + "," + parseInt(h[1] + h[1], 16) + "," + parseInt(h[2] + h[2], 16) + "," + alpha + ")";
+    }
+    m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i.exec(s);
+    if (m) return "rgba(" + Math.round(+m[1]) + "," + Math.round(+m[2]) + "," + Math.round(+m[3]) + "," + alpha + ")";
+    return "rgba(245,197,24," + alpha + ")";
   }
 
   // xy: one frame of points, st: their states (1 = filled in, 2 = lost) or null,
@@ -18,12 +32,20 @@
   // o.ghost draws a thin, flat figure (the address pose behind the live one).
   function draw(c, xy, st, idx, bones, X, Y, o) {
     o = o || {};
-    if (!xy) return;
+    if (!c || !xy || !idx || !Array.isArray(bones)) return;
     const color = o.color || YELLOW, ghost = !!o.ghost;
-    const ok = (n) => { const i = idx[n]; return i != null && xy[i] && isNum(xy[i][0]) && (!st || st[i] !== 2); };
+    const ok = (n) => {
+      const i = idx[n];
+      if (i == null) return false;
+      const pt = xy[i];
+      if (!pt || !isNum(pt[0]) || !isNum(pt[1]) || (st && st[i] === 2)) return false;
+      return isNum(X(pt)) && isNum(Y(pt));
+    };
     const P = (n) => [X(xy[idx[n]]), Y(xy[idx[n]])];
     const filled = (n) => !!(st && st[idx[n]] === 1);
-    const w = clamp((o.size || 420) * 0.0085, 2, 6.5) * (o.weight || 1);
+    const sz = isNum(o.size) && o.size > 0 ? o.size : 420;
+    const wt = isNum(o.weight) && o.weight > 0 ? o.weight : 1;
+    const w = clamp(sz * 0.0085, 2, 6.5) * wt;
 
     const bonesPath = () => {
       c.beginPath();
@@ -59,7 +81,8 @@
     // trunk: shoulders to hips, lightly filled so the turn reads at a glance
     if (ok("l_shoulder") && ok("r_shoulder") && ok("l_hip") && ok("r_hip")) {
       const a = P("l_shoulder"), b = P("r_shoulder"), d = P("r_hip"), e = P("l_hip");
-      const g = c.createLinearGradient(0, Math.min(a[1], b[1]), 0, Math.max(d[1], e[1]));
+      const y0 = Math.min(a[1], b[1]), y1 = Math.max(d[1], e[1]);
+      const g = c.createLinearGradient(0, y0, 0, y1 === y0 ? y0 + 1 : y1);
       g.addColorStop(0, rgba(color, 0.2)); g.addColorStop(1, rgba(color, 0.06));
       c.fillStyle = g;
       c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.lineTo(d[0], d[1]); c.lineTo(e[0], e[1]); c.closePath(); c.fill();

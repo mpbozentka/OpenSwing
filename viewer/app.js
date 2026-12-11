@@ -9,10 +9,19 @@
   const VIEW_LABEL = { "face-on": "Face on", "down-the-line": "Down the line" };
   const VIEW_CLIP = { "face-on": "FACE-ON CLIP", "down-the-line": "DOWN-THE-LINE CLIP" };
   const SPEEDS = [1, 0.5, 0.25];
-  const JOINTS = ["l_shoulder", "r_shoulder", "l_elbow", "r_elbow", "l_wrist", "r_wrist",
-    "l_hip", "r_hip", "l_knee", "r_knee", "l_ankle", "r_ankle"];
-  const YELLOW = "#f5c518";
-  const FILLED = "#ff8a1f";
+  const P_ORDER = ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10"];
+  const P_NAMES = {
+    P1: "Address",
+    P2: "Shaft parallel, takeaway",
+    P3: "Lead arm parallel, backswing",
+    P4: "Top",
+    P5: "Lead arm parallel, downswing",
+    P6: "Shaft parallel, downswing",
+    P7: "Impact",
+    P8: "Shaft parallel, follow-through",
+    P9: "Trail arm parallel",
+    P10: "Finish",
+  };
 
   const $ = (id) => document.getElementById(id);
   const S = {
@@ -36,6 +45,9 @@
     tab: "analyze",
     sel: null,          // {view, id} graphed on Measurements
     videoBroken: {},    // view key -> true when the browser can't play it
+    swings: [],         // array from /api/swings, pushed in by swings.js via setSwings
+    compareClip: null,  // selected comparison clip ID, persisted per clip
+    hasRaw: false,      // true if current swing has raw points.npz
   };
   const videos = {};
   let rvfcHandle = null, rafHandle = null, synth = null;
@@ -91,6 +103,7 @@
     S.swing = await get(swingPath);
     await loadHanded(S.swing.clip);
     try { S.mirror = localStorage.getItem("lab.mirror." + S.swing.clip) === "1"; } catch (e) {}
+    try { S.compareClip = localStorage.getItem("openswing.compare." + S.swing.clip) || null; } catch (e) { S.compareClip = null; }
     S.scorecardPath = swingPath.replace(/[^/]*$/, "") + "scorecard.json";
     S.viewKeys = Object.keys(S.swing.views || {});
     const results = await Promise.all(S.viewKeys.map((k) => get(S.swing.views[k])));
@@ -102,6 +115,7 @@
     const sb = fo.measurements.find((m) => m.id === "side_bend") || fo.measurements[0];
     S.sel = sb ? { view: fo.clip.view || S.viewKeys[0], id: sb.id } : null;
     if (S.sel && !S.views[S.sel.view]) S.sel.view = S.viewKeys[0];
+    syncHasRaw();
   }
 
   function setupVideos() {
@@ -132,7 +146,13 @@
 
   function updateStageMsg() {
     const el = $("stageMsg");
-    if (S.videoBroken[S.view]) {
+    if (!el) return;
+    if (S.avatar && !has3d()) {
+      const A3 = window.Avatar3D;
+      const st = A3 && A3.status && S.swing && S.swing.clip ? A3.status("out/" + S.swing.clip + "/avatar3d.json") : "missing";
+      el.textContent = st === "loading" ? "Loading 3D avatar…" : "No 3D avatar file for this swing yet.";
+      el.hidden = false;
+    } else if (S.videoBroken[S.view]) {
       el.textContent = "No video included for this swing, so the skeleton plays on its own. The README says how to add it.";
       el.hidden = false;
     } else el.hidden = true;
@@ -221,102 +241,19 @@
     if (p) setFrame(p.frame);
   }
 
-  // ---------- avatar ----------
-  // A grey studio mannequin built on the tracked points, seen from the camera's own angle.
-  const AV_H = {};
+  // ---------- golfer height helper (used for skeleton & hand path sizing) ----------
+  const AV_H = new WeakMap();
   function avatarHeight(r) {
-    const key = r.clip.id + "/" + r.clip.view;
-    if (AV_H[key]) return AV_H[key];
+    const cached = AV_H.get(r);
+    if (cached) return cached;
     const idx = indexOf(r), p1 = (r.positions.find((p) => p.p === "P1") || { frame: 0 }).frame;
     const xy = r.points.xy[p1] || r.points.xy[0], g = (n) => xy[idx[n]];
     let h = r.clip.height * 0.4;
     if (g("head") && g("l_ankle") && g("r_ankle")) h = (g("l_ankle")[1] + g("r_ankle")[1]) / 2 - g("head")[1];
     let floor = Math.max(...["l_heel", "r_heel", "l_big_toe", "r_big_toe"].map((n) => (g(n) ? g(n)[1] : 0)));
-    return (AV_H[key] = { h, floor });
-  }
-  function drawAvatar(r, f, X, Y, s, cw, ch) {
-    const A = avatarHeight(r), H = A.h * s;
-    const floorY = Y([0, A.floor]), horizon = floorY - 0.16 * H;
-    // studio: grey wall, bright seam, green floor
-    let g = ctx.createLinearGradient(0, horizon - 1.3 * H, 0, horizon);
-    g.addColorStop(0, "#4b4b4d"); g.addColorStop(0.75, "#6b6b6d"); g.addColorStop(1, "#f2f2f0");
-    ctx.fillStyle = g; ctx.fillRect(0, 0, cw, Math.max(0, horizon));
-    g = ctx.createLinearGradient(0, horizon, 0, horizon + 0.5 * H);
-    g.addColorStop(0, "#2f7a3a"); g.addColorStop(1, "#174a22");
-    ctx.fillStyle = g; ctx.fillRect(0, horizon, cw, ch - horizon);
-
-    const P = r.points, xy = P.xy[f], st = P.state[f];
-    if (!xy) return;
-    const idx = indexOf(r);
-    const ok = (n) => { const i = idx[n]; return i != null && xy[i] && isNum(xy[i][0]) && (!st || st[i] !== 2); };
-    const q = (n) => [X(xy[idx[n]]), Y(xy[idx[n]])];
-    const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-
-    // shadow on the floor
-    if (ok("l_ankle") && ok("r_ankle")) {
-      const m = mid(q("l_ankle"), q("r_ankle"));
-      ctx.save(); ctx.fillStyle = "rgba(0,0,0,0.28)"; ctx.beginPath();
-      ctx.ellipse(m[0], floorY, Math.abs(q("l_ankle")[0] - q("r_ankle")[0]) / 2 + 0.16 * H, 0.035 * H, 0, 0, Math.PI * 2); ctx.fill(); ctx.restore();
-    }
-    // one rounded, tapered body part, shaded like a cylinder lit from the upper left
-    const part = (a, b, ra, rb, light, dark) => {
-      const dx = b[0] - a[0], dy = b[1] - a[1], d = Math.hypot(dx, dy) || 1;
-      let nx = -dy / d, ny = dx / d;
-      if (nx + ny > 0) { nx = -nx; ny = -ny; }
-      const m = mid(a, b), rr = Math.max(ra, rb);
-      const gr = ctx.createLinearGradient(m[0] + nx * rr, m[1] + ny * rr, m[0] - nx * rr, m[1] - ny * rr);
-      gr.addColorStop(0, light || "#77777b"); gr.addColorStop(0.45, "#3d3d40"); gr.addColorStop(1, dark || "#19191b");
-      ctx.fillStyle = gr;
-      ctx.beginPath();
-      ctx.moveTo(a[0] + nx * ra, a[1] + ny * ra); ctx.lineTo(b[0] + nx * rb, b[1] + ny * rb);
-      ctx.lineTo(b[0] - nx * rb, b[1] - ny * rb); ctx.lineTo(a[0] - nx * ra, a[1] - ny * ra); ctx.closePath(); ctx.fill();
-      ctx.beginPath(); ctx.arc(a[0], a[1], ra, 0, Math.PI * 2); ctx.fill();
-      ctx.beginPath(); ctx.arc(b[0], b[1], rb, 0, Math.PI * 2); ctx.fill();
-    };
-    const limb = (a, b, ra, rb, l, d) => { if (ok(a) && ok(b)) part(q(a), q(b), ra * H, rb * H, l, d); };
-    ctx.save();
-    // feet and legs
-    for (const sd of ["l_", "r_"]) {
-      limb(sd + "heel", sd + "big_toe", 0.022, 0.02);
-      limb(sd + "knee", sd + "ankle", 0.04, 0.026);
-      limb(sd + "hip", sd + "knee", 0.058, 0.042);
-    }
-    // trunk: pelvis, spine, chest
-    limb("l_hip", "r_hip", 0.06, 0.06);
-    if (ok("neck") && ok("hip")) {
-      const n = q("neck"), h = q("hip"), c = [n[0] + (h[0] - n[0]) * 0.3, n[1] + (h[1] - n[1]) * 0.3];
-      part(c, h, 0.085 * H, 0.07 * H);
-      part(n, c, 0.06 * H, 0.085 * H);
-    }
-    limb("l_shoulder", "r_shoulder", 0.05, 0.05);
-    // head, with a short neck
-    if (ok("head") && ok("neck")) {
-      const hd = q("head"), n = q("neck"), d = Math.hypot(n[0] - hd[0], n[1] - hd[1]) || 1;
-      const rad = Math.max(d * 0.42, 4), u = [(n[0] - hd[0]) / d, (n[1] - hd[1]) / d];
-      const c = [hd[0] + u[0] * rad, hd[1] + u[1] * rad];
-      part(c, n, 0.03 * H, 0.035 * H);
-      const gr = ctx.createRadialGradient(c[0] - rad * 0.35, c[1] - rad * 0.4, rad * 0.1, c[0], c[1], rad);
-      gr.addColorStop(0, "#77777b"); gr.addColorStop(0.55, "#3d3d40"); gr.addColorStop(1, "#19191b");
-      ctx.fillStyle = gr; ctx.beginPath(); ctx.ellipse(c[0], c[1], rad * 0.88, rad, Math.atan2(u[1], u[0]) - Math.PI / 2, 0, Math.PI * 2); ctx.fill();
-    }
-    // arms, then white gloves
-    for (const sd of ["l_", "r_"]) {
-      limb(sd + "shoulder", sd + "elbow", 0.04, 0.032);
-      limb(sd + "elbow", sd + "wrist", 0.032, 0.023);
-    }
-    for (const sd of ["l_", "r_"]) {
-      if (!ok(sd + "wrist") || !ok(sd + "elbow")) continue;
-      const w = q(sd + "wrist"), e = q(sd + "elbow"), d = Math.hypot(w[0] - e[0], w[1] - e[1]) || 1;
-      const tip = [w[0] + ((w[0] - e[0]) / d) * 0.035 * H, w[1] + ((w[1] - e[1]) / d) * 0.035 * H];
-      part(w, tip, 0.026 * H, 0.028 * H, "#ffffff", "#9a9a9a");
-    }
-    // tracking markers
-    ctx.fillStyle = "#ffffff";
-    for (const name of JOINTS) {
-      if (!ok(name)) continue;
-      const m = q(name); ctx.beginPath(); ctx.arc(m[0], m[1], Math.max(2, 0.006 * H), 0, Math.PI * 2); ctx.fill();
-    }
-    ctx.restore();
+    const out = { h, floor };
+    AV_H.set(r, out);
+    return out;
   }
 
   // ---------- zoom ----------
@@ -407,6 +344,30 @@
     clearTimeout(toast.t); toast.t = setTimeout(() => (el.style.opacity = "0"), bad ? 6000 : 2500);
   }
   let savingMarker = false;
+  function syncMarkerPick() {
+    const sel = $("markerPick");
+    if (!sel) return;
+    const posList = S.swing && S.views[S.view] ? positions() : [];
+    sel.textContent = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "Set P here…";
+    sel.appendChild(defOpt);
+    for (const pName of P_ORDER) {
+      const pObj = posList.find((x) => x.p === pName);
+      const label = (pObj && pObj.name) || P_NAMES[pName] || pName;
+      const opt = document.createElement("option");
+      opt.value = pName;
+      opt.textContent = "Set " + pName + " (" + label + ") here";
+      sel.appendChild(opt);
+    }
+    sel.value = "";
+    sel.disabled = !S.hasRaw;
+    sel.title = S.hasRaw
+      ? "Move a P1–P10 position to the current frame (or press Shift + 1 to 0)"
+      : "Editing P positions requires raw tracking data (points.npz), which is not included for this swing";
+  }
+
   async function setMarkerHere(name) {
     if (savingMarker || S.tab !== "analyze") return;
     if (S.playing) pause();
@@ -418,14 +379,59 @@
         body: JSON.stringify({ clip: S.swing.clip, view, p: name, frame }) });
       const out = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(out.error || (res.status + " " + res.statusText));
+      if (window.Avatar3D && window.Avatar3D.invalidate) {
+        window.Avatar3D.invalidate("out/" + S.swing.clip + "/avatar3d.json");
+      }
       await load();
       S.view = view; S.frame = frame; if (sel) S.sel = sel;
       buildTicks();
+      syncMarkerPick();
       render();
       toast(name + " set to frame " + (frame + 1) + " (was " + (out.was + 1) + ") · " + (view === "face-on" ? "face on" : "down the line") + " only");
     } catch (err) {
       toast("Could not set " + name + ": " + (err && err.message ? err.message : err), true);
     } finally { savingMarker = false; }
+  }
+
+  // ---------- dynamic comparison target & swings list ----------
+  function getCompareClip() {
+    if (!S.swing) return null;
+    if (S.compareClip) {
+      if (!S.swings.length || S.swings.some((x) => x.clip === S.compareClip)) return S.compareClip;
+    }
+    return /iron|wedge/i.test([S.swing.title, S.swing.clip, S.swing.club].join(" ")) ? "rory-iron" : "rory-sim";
+  }
+  function setCompareClip(c) {
+    S.compareClip = c || null;
+    if (S.swing && S.swing.clip) {
+      try {
+        if (S.compareClip) localStorage.setItem("openswing.compare." + S.swing.clip, S.compareClip);
+        else localStorage.removeItem("openswing.compare." + S.swing.clip);
+      } catch (e) {}
+    }
+    render();
+  }
+  function syncHasRaw() {
+    if (!S.swing || !S.swings.length) {
+      S.hasRaw = false;
+    } else {
+      const sw = S.swings.find((x) => x.clip === S.swing.clip);
+      S.hasRaw = !!(sw && ("has_raw" in sw ? sw.has_raw : sw.hasRaw));
+    }
+    syncMarkerPick();
+  }
+  function setSwings(list) {
+    S.swings = Array.isArray(list) ? list : [];
+    syncHasRaw();
+    if (S.swing) render();
+  }
+  function getSwings() { return S.swings || []; }
+  function titleOfClip(c) {
+    if (!c) return null;
+    const sw = (S.swings || []).find((x) => x.clip === c);
+    if (sw && sw.title) return sw.title;
+    if (/^rory-/i.test(c)) return "Rory";
+    return c;
   }
 
   function cycleSpeed() {
@@ -440,17 +446,33 @@
     if (!S.views[k] || k === S.view) return;
     const wasPlaying = S.playing;
     if (wasPlaying) pause();
-    // On a P position, land on that P as marked in the other view (the two
-    // views' markers can differ by a frame); otherwise keep the same frame.
-    const onP = pAt(S.frame);
+    // On a P position, land on that P in the other view; between P positions,
+    // interpolate between matching P positions so both views stay on the same moment.
+    const prevFrame = S.frame;
+    const fromPos = positions();
+    const onP = pAt(prevFrame);
     S.view = k;
-    const same = onP && positions().find((p) => p.p === onP.p);
-    S.frame = clampFrame(same ? same.frame : S.frame);
+    const toPos = positions();
+    const same = onP && toPos.find((p) => p.p === onP.p);
+    let nextFrame = prevFrame;
+    if (same) {
+      nextFrame = same.frame;
+    } else {
+      const pairFrom = [], pairTo = [];
+      for (const pName of P_ORDER) {
+        const a = fromPos.find((p) => p.p === pName);
+        const b = toPos.find((p) => p.p === pName);
+        if (a && b) { pairFrom.push(a); pairTo.push(b); }
+      }
+      if (pairFrom.length >= 2) nextFrame = matchFrame(prevFrame, pairFrom, pairTo);
+    }
+    S.frame = clampFrame(nextFrame);
     showActiveVideo();
     applyZoom();
     seekVideo();
     updateStageMsg();
     buildTicks();
+    syncMarkerPick();
     render();
   }
 
@@ -525,10 +547,13 @@
     tog("btnSkeleton", S.showSkeleton); tog("btnHand", S.showHand); tog("btnGhost", S.showGhost); tog("btnAvatar", S.avatar); tog("btnMirror", S.mirror);
     $("btnMirror").title = mirrorTitle();
     tog("btnVideo", S.showVideo);
-    const split = isSplit(), flat = S.avatar && !split;
-    $("btnSkeleton").disabled = $("btnGhost").disabled = flat;
-    $("stage").classList.toggle("avatar-on", flat);
+    const use3d = S.avatar && has3d();
+    const split = !!(use3d && S.showVideo);
+    const no2d = !S.showVideo || (use3d && !split);
+    $("btnSkeleton").disabled = $("btnGhost").disabled = no2d;
+    $("stage").classList.toggle("avatar-on", use3d && !split);
     $("stage").classList.toggle("split", split);
+    updateStageMsg();
 
     renderTimeline(before);
     renderSidebar(at, before, after);
@@ -536,6 +561,7 @@
     draw();
   }
 
+  let sidebarCache = { key: null, result: null, items: [] };
   function renderSidebar(at, before, after) {
     const r = R(), f = S.frame;
     const view = VIEW_LABEL[S.view].toLowerCase();
@@ -552,43 +578,68 @@
       $("sideSub").textContent = before && after ? "Between positions · " + view : cap(view);
     }
 
-    const box = $("mrows");
-    box.textContent = "";
-    const p1 = r.positions.find((p) => p.p === "P1");
-    for (const m of r.measurements) {
-      const v = m.series ? m.series[f] : null;
-      const row = document.createElement("div");
-      row.className = "mrow";
-      const tc = trustClass(m.trust);
-      const val = fmtValue(m, v, true);
-      row.innerHTML =
-        '<span class="mg"></span><div class="mtxt"><div class="ml"></div><div class="ms"></div></div>' +
-        '<div class="mv"></div>' +
-        '<div class="mt ' + tc + '-t"><span class="dot ' + tc + '"></span></div>' +
-        '<div class="mbar"><i class="mbar-home"></i><i class="mbar-now"></i></div>';
-      row.querySelector(".ml").textContent = m.label;
-      row.querySelector(".ms").textContent = m.sub || "";
-      row.querySelector(".ms").title = m.sub || "";
-      const mv = row.querySelector(".mv");
-      mv.textContent = (m.trust === "Rough" && isNum(v) ? "≈ " : "") + val;
-      if (!isNum(v)) mv.classList.add("na");
-      row.querySelector(".mt").append(m.trust);
-      row.title = m.trust + ": " + (m.why || "") + "\nThe bar shows where this sits between its lowest and highest in the swing; the tick is address.\nClick to put this on the graph or take it off.";
-      // where the value sits inside this swing's own range, with a tick at address
-      const rg = rangeOf(r, m), bar = row.querySelector(".mbar");
-      const at = (x) => Math.max(0, Math.min(100, ((x - rg.lo) / (rg.hi - rg.lo)) * 100)) + "%";
-      const home = p1 && m.series ? m.series[p1.frame] : null;
-      if (rg.ok && isNum(v)) bar.querySelector(".mbar-now").style.left = at(v); else bar.classList.add("na");
-      if (rg.ok && isNum(home)) bar.querySelector(".mbar-home").style.left = at(home); else bar.querySelector(".mbar-home").hidden = true;
-      if (window.Graphs) {
-        const key = S.view + ":" + m.id, col = window.Graphs.colorOf(key);
-        if (col) {
-          row.classList.add("graphed"); row.style.setProperty("--mc", col);
-          row.querySelector(".mg").style.background = col; row.querySelector(".mg").style.borderColor = col;
+    const cacheKey = (S.swing ? S.swing.clip : "") + "|" + S.view + "|" + r.measurements.map((m) => m.id).join(",");
+    if (sidebarCache.key !== cacheKey || sidebarCache.result !== r) {
+      const box = $("mrows");
+      box.textContent = "";
+      const p1 = r.positions.find((p) => p.p === "P1");
+      const items = [];
+      for (const m of r.measurements) {
+        const row = document.createElement("div");
+        row.className = "mrow";
+        const tc = trustClass(m.trust);
+        row.innerHTML =
+          '<span class="mg"></span><div class="mtxt"><div class="ml"></div><div class="ms"></div></div>' +
+          '<div class="mv"></div>' +
+          '<div class="mt ' + tc + '-t"><span class="dot ' + tc + '"></span></div>' +
+          '<div class="mbar"><i class="mbar-home"></i><i class="mbar-now"></i></div>';
+        row.querySelector(".ml").textContent = m.label;
+        row.querySelector(".ms").textContent = m.sub || "";
+        row.querySelector(".ms").title = m.sub || "";
+        row.querySelector(".mt").append(m.trust);
+        row.title = m.trust + ": " + (m.why || "") + "\nThe bar shows where this sits between its lowest and highest in the swing; the tick is address.\nClick to put this on the graph or take it off.";
+        const rg = rangeOf(r, m);
+        const bar = row.querySelector(".mbar");
+        const barHome = bar.querySelector(".mbar-home");
+        const barNow = bar.querySelector(".mbar-now");
+        const home = p1 && m.series ? m.series[p1.frame] : null;
+        if (rg.ok && isNum(home)) {
+          barHome.style.left = Math.max(0, Math.min(100, ((home - rg.lo) / (rg.hi - rg.lo)) * 100)) + "%";
+        } else {
+          barHome.hidden = true;
         }
-        row.addEventListener("click", () => window.Graphs.toggle(key));
+        const key = S.view + ":" + m.id;
+        row.addEventListener("click", () => { if (window.Graphs) window.Graphs.toggle(key); });
+        box.appendChild(row);
+        items.push({ m, key, row, mg: row.querySelector(".mg"), mv: row.querySelector(".mv"), bar, barNow, rg });
       }
-      box.appendChild(row);
+      sidebarCache = { key: cacheKey, result: r, items };
+    }
+
+    for (const it of sidebarCache.items) {
+      const m = it.m;
+      const v = m.series ? m.series[f] : null;
+      const ok = isNum(v);
+      const val = fmtValue(m, v, true);
+      it.mv.textContent = (m.trust === "Rough" && ok ? "≈ " : "") + val;
+      it.mv.classList.toggle("na", !ok);
+      if (it.rg.ok && ok) {
+        it.bar.classList.remove("na");
+        it.barNow.style.left = Math.max(0, Math.min(100, ((v - it.rg.lo) / (it.rg.hi - it.rg.lo)) * 100)) + "%";
+      } else {
+        it.bar.classList.add("na");
+      }
+      const col = window.Graphs ? window.Graphs.colorOf(it.key) : null;
+      it.row.classList.toggle("graphed", !!col);
+      if (col) {
+        it.row.style.setProperty("--mc", col);
+        it.mg.style.background = col;
+        it.mg.style.borderColor = col;
+      } else {
+        it.row.style.removeProperty("--mc");
+        it.mg.style.background = "";
+        it.mg.style.borderColor = "";
+      }
     }
   }
 
@@ -620,7 +671,8 @@
       lab.style.left = x;
       lab.textContent = p.p;
       lab.dataset.p = p.p;
-      lab.title = p.p + " · " + p.name + " · frame " + (p.frame + 1);
+      const keyNum = p.p === "P10" ? "0" : p.p.slice(1);
+      lab.title = p.p + " · " + p.name + " · frame " + (p.frame + 1) + "\nClick to jump · Shift + " + keyNum + " to move here";
       lab.addEventListener("pointerdown", (e) => e.stopPropagation());
       lab.addEventListener("click", (e) => { e.stopPropagation(); setFrame(p.frame); });
       box.append(tick, lab);
@@ -685,10 +737,9 @@
     const ox = ((cw - c.width * s0) / 2) * Zm.k + Zm.tx, oy = ((ch - c.height * s0) / 2) * Zm.k + Zm.ty;
     const X = S.mirror ? (pt) => cw - (ox + pt[0] * s) : (pt) => ox + pt[0] * s, Y = (pt) => oy + pt[1] * s;
 
-    // real 3D body when the two views have been merged for this swing; flat mannequin otherwise
+    // 3D body when avatar3d.json exists for this swing
     const A3 = window.Avatar3D, use3d = S.avatar && has3d();
-    const flat = S.avatar && !use3d;          // the flat mannequin is drawn over the video
-    for (const k in videos) videos[k].style.opacity = S.avatar && !split ? "0" : "";
+    for (const k in videos) videos[k].style.opacity = !S.showVideo || (use3d && !split) ? "0" : "";
     if (A3) A3.show(use3d, split);
     if (A3 && A3.setMirror) A3.setMirror(S.mirror);
     if (use3d) {
@@ -696,8 +747,9 @@
       A3.setRow(S.view, f, { p1: fp("P1"), p4: fp("P4"), p7: fp("P7"), trail: S.showHand });
       drawGhost3d(f);
       if (!split) return;                     // 3D only: nothing to draw on the video
+    } else if (!S.showVideo) {
+      return;
     }
-    if (flat) drawAvatar(r, f, X, Y, s, cw, ch);
 
     const frameOfP = (n) => { const q = positions().find((p) => p.p === n); return q ? q.frame : null; };
     const p1 = positions().find((p) => p.p === "P1");
@@ -722,16 +774,34 @@
         if (pen) ctx.lineTo(X(h), Y(h)); else { ctx.moveTo(X(h), Y(h)); pen = true; }
       }
       ctx.stroke();
-      // then the colour, brightest nearest the hands
+      // then the colour, bucketed into 10 alpha steps per phase (~10-12 stroke calls total)
       const span = Math.max(1, f - p1.frame);
+      const STEPS = 10;
       ctx.lineWidth = wd;
+      let curCol = null, curBucket = -1, penUp = true, hasSeg = false;
+      const flush = () => {
+        if (!hasSeg) return;
+        ctx.globalAlpha = 0.5 + 0.5 * ((curBucket + 0.5) / STEPS);
+        ctx.strokeStyle = curCol;
+        ctx.stroke();
+        hasSeg = false;
+      };
       for (let i = p1.frame + 1; i <= f; i++) {
         const a = r.hand_path[i - 1], b = r.hand_path[i];
-        if (!good(a) || !good(b)) continue;
-        ctx.globalAlpha = 0.5 + 0.5 * ((i - p1.frame) / span);
-        ctx.strokeStyle = colorAt(i);
-        ctx.beginPath(); ctx.moveTo(X(a), Y(a)); ctx.lineTo(X(b), Y(b)); ctx.stroke();
+        if (!good(a) || !good(b)) { penUp = true; continue; }
+        const col = colorAt(i);
+        const bucket = Math.min(STEPS - 1, Math.floor(((i - p1.frame) / span) * STEPS));
+        if (col !== curCol || bucket !== curBucket) {
+          flush();
+          curCol = col; curBucket = bucket;
+          ctx.beginPath();
+          penUp = true;
+        }
+        if (penUp) { ctx.moveTo(X(a), Y(a)); penUp = false; }
+        ctx.lineTo(X(b), Y(b));
+        hasSeg = true;
       }
+      flush();
       ctx.globalAlpha = 1;
       // a dot where the hands were at each position already passed
       ctx.font = "600 10px Inter, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
@@ -749,7 +819,7 @@
       ctx.restore();
     }
 
-    if (flat || !r.points) return;
+    if (!r.points) return;
     const P = r.points, idx = indexOf(r);
     // where the golfer stood at address, faint, behind the live skeleton
     if (S.showGhost && p1 && f !== p1.frame && P.xy[p1.frame]) {
@@ -816,11 +886,14 @@
     const f0 = p1.frame, f1 = Math.max(p10.frame, f0 + 1);
     const w = Number(m.wobble) || 0;
     const series = m.series || [];
-    // Rory with the same club, at each P position (his own frames), if his swing is on this computer
-    const isModel = /^rory-/.test(S.swing.clip);
-    const rory = !isModel && window.Compare && window.Compare.model ? window.Compare.model(view) : null;
-    const rm = rory && rory.measurements.find((x) => x.id === m.id);
-    const roryAt = (p) => (rm && rm.at && isNum(rm.at[p]) ? rm.at[p] : null);
+    // Comparison swing at each P position (its own frames), if available
+    const C = window.Compare;
+    const cmpClip = C && C.modelName ? C.modelName() : getCompareClip();
+    const cmpTitle = (C && C.modelTitle && C.modelTitle()) || titleOfClip(cmpClip) || "Rory";
+    const isSame = !cmpClip || cmpClip === S.swing.clip;
+    const comp = !isSame && C && C.model ? C.model(view) : null;
+    const rm = comp && comp.measurements.find((x) => x.id === m.id);
+    const compAt = (p) => (rm && rm.at && isNum(rm.at[p]) ? rm.at[p] : null);
 
     let lo = Infinity, hi = -Infinity;
     for (let i = f0; i <= f1; i++) {
@@ -828,7 +901,7 @@
       if (isNum(v)) { lo = Math.min(lo, v - w); hi = Math.max(hi, v + w); }
     }
     for (const p of pos) {
-      for (const v of [m.at ? m.at[p.p] : null, roryAt(p.p)]) if (isNum(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+      for (const v of [m.at ? m.at[p.p] : null, compAt(p.p)]) if (isNum(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
     }
     if (!isFinite(lo)) { lo = 0; hi = 1; }
     if (hi - lo < (m.unit === "in" ? 1 : 4)) {
@@ -908,15 +981,15 @@
       el("polyline", { class: "line", points: pts.join(" ") });
     }
 
-    // Rory: dashed line through his value at each position
+    // Comparison swing: dashed line through its value at each position
     if (rm) {
-      const rp = pos.map((p) => [x(p.frame), roryAt(p.p)]).filter((q) => q[1] != null);
+      const rp = pos.map((p) => [x(p.frame), compAt(p.p)]).filter((q) => q[1] != null);
       if (rp.length > 1) el("polyline", { class: "rline", points: rp.map((q) => q[0].toFixed(1) + "," + y(q[1]).toFixed(1)).join(" ") });
       for (const p of pos) {
-        const v = roryAt(p.p);
+        const v = compAt(p.p);
         if (v == null) continue;
         const d = el("rect", { class: "rdot", x: x(p.frame) - 3.5, y: y(v) - 3.5, width: 7, height: 7, transform: "rotate(45 " + x(p.frame) + " " + y(v) + ")" });
-        el("title", {}, "Rory at " + p.p + " · " + fmtValue(m, v, true), d);
+        el("title", {}, cmpTitle + " at " + p.p + " · " + fmtValue(m, v, true), d);
       }
     }
 
@@ -945,7 +1018,7 @@
       key.textContent = "";
       const item = (cls, text) => { const s = document.createElement("span"); s.className = "gkey " + cls; s.textContent = text; key.appendChild(s); };
       item("mine", S.swing.title || "This swing");
-      if (rm) item("rory", "Rory at each position");
+      if (rm) item("rory", cmpTitle + " at each position");
       if (w > 0) item("wob", "Tracking wobble");
     }
   }
@@ -1058,7 +1131,7 @@
     $("rKicker").textContent = "RORY TEST · DRIVER · RUN " + Math.max(1, hist.length);
     $("rWithin").textContent = sc.within;
     $("rOf").textContent = "of " + sc.of + " within tolerance";
-    $("rText").textContent = "Published 3D numbers stay hidden while the Lab measures, then it is scored. " + (sc.caveat || "");
+    $("rText").textContent = "Published 3D numbers stay hidden while OpenSwing measures, then it is scored. " + (sc.caveat || "");
     $("rSource").textContent = sc.source ? "Source: " + sc.source : "";
 
     const runs = $("rRuns");
@@ -1079,7 +1152,7 @@
     table.textContent = "";
     const head = table.createTHead().insertRow();
     const cols = [["Measurement", ""], ["At", ""], ["Clip", ""], ["Trust", ""], ["GEARS", "num"],
-      ["Lab", "num"], ["Gap", "num"], ["Allowed", "num"], ["Result", "res"]];
+      ["OpenSwing", "num"], ["Gap", "num"], ["Allowed", "num"], ["Result", "res"]];
     for (const [t, c] of cols) {
       const th = document.createElement("th");
       th.textContent = t;
@@ -1139,8 +1212,8 @@
   }
 
   // ---------- input ----------
-  // ---------- Rory see-through in 3D ----------
-  // His frame that matches ours: the same share of the way between the same two P positions.
+  // ---------- Comparison swing see-through in 3D ----------
+  // Matching frame: the same share of the way between the same two P positions.
   function matchFrame(f, mine, theirs) {
     const a = mine.map((p) => p.frame), b = theirs.map((p) => p.frame);
     if (f <= a[0]) return b[0] - (a[0] - f);
@@ -1149,17 +1222,16 @@
   }
   function drawGhost3d(f) {
     const A3 = window.Avatar3D, C = window.Compare;
-    const name = C && C.modelName ? C.modelName() : null;
+    const name = C && C.modelName ? C.modelName() : getCompareClip();
     const off = () => { A3.setGhost(null); S.ghostFlipped = null; syncGhostButton(); };
     if (!S.ghost || !name || name === S.swing.clip) return off();
-    const rory = C.model(S.view);
-    if (!rory) return off();
+    const comp = C && C.model ? C.model(S.view) : null;
+    if (!comp) return off();
     const path = "out/" + name + "/avatar3d.json";
-    const ORDER = ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10"];
-    const pick = (ps) => ORDER.map((p) => ps.find((q) => q.p === p)).filter(Boolean);
-    const mine = pick(positions()), theirs = pick(rory.positions);
+    const pick = (ps) => P_ORDER.map((p) => ps.find((q) => q.p === p)).filter(Boolean);
+    const mine = pick(positions()), theirs = pick(comp.positions);
     if (mine.length !== 10 || theirs.length !== 10) return off();
-    const rf = Math.max(0, Math.min(rory.clip.frames - 1, Math.round(matchFrame(f, mine, theirs))));
+    const rf = Math.max(0, Math.min(comp.clip.frames - 1, Math.round(matchFrame(f, mine, theirs))));
     const rows = A3.rowsOf ? A3.rowsOf(path, S.view) : null;
     if (!rows) { A3.setGhost(path, 0, null); A3.setGhost(null); return; }   // still loading; the "avatar3d" event redraws
     const myRows = A3.rowsOf("out/" + S.swing.clip + "/avatar3d.json", S.view);
@@ -1168,12 +1240,198 @@
   }
   function syncGhostButton() {
     const b = $("btnRory3d"); if (!b) return;
-    const name = window.Compare && window.Compare.modelName ? window.Compare.modelName() : null;
+    const C = window.Compare;
+    const name = C && C.modelName ? C.modelName() : getCompareClip();
+    const label = (C && C.modelTitle && C.modelTitle()) || titleOfClip(name) || "Rory";
     b.hidden = !name || name === (S.swing && S.swing.clip);
     b.classList.toggle("on", !!S.ghost);
-    // Rory is drawn the same hand as the open swing, so say so when that is not his own hand
+    // The comparison golfer is drawn the same hand as the open swing, so say so when that is flipped
     const flipped = S.ghostFlipped != null && name && shownHand() !== handedOf(name);
-    b.textContent = S.ghost ? "Rory overlaid" + (flipped ? " · flipped to " + shownHand() + "-handed" : "") : "Overlay Rory";
+    b.textContent = S.ghost ? label + " overlaid" + (flipped ? " · flipped to " + shownHand() + "-handed" : "") : "Overlay " + label;
+    b.title = "Draw " + label + " see-through on top, the same height, matched P position to P position, turned to the same hand (R)";
+  }
+
+  // ---------- snapshot, CSV export, and keyboard shortcuts help ----------
+  function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function saveSnapshot() {
+    if (!S.swing || !S.views[S.view]) return;
+    try {
+      const stage = $("stage");
+      const stageW = stage.clientWidth, stageH = stage.clientHeight;
+      if (!stageW || !stageH) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const off = document.createElement("canvas");
+      off.width = Math.round(stageW * dpr);
+      off.height = Math.round(stageH * dpr);
+      const octx = off.getContext("2d");
+      octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      octx.fillStyle = "#10110e";
+      octx.fillRect(0, 0, stageW, stageH);
+
+      const use3d = S.avatar && has3d();
+      const split = !!(use3d && S.showVideo);
+      const avCanvas = $("avatar3d");
+      if (use3d && window.Avatar3D && window.Avatar3D.refresh) window.Avatar3D.refresh();
+
+      if (!use3d || split) {
+        const cw = paneW();
+        const r = R(), c = r.clip;
+        const v = activeVideo();
+        octx.save();
+        octx.beginPath();
+        octx.rect(0, 0, cw, stageH);
+        octx.clip();
+        if (S.showVideo && v && !S.videoBroken[S.view] && v.readyState >= 2) {
+          const vw = v.videoWidth || c.width, vh = v.videoHeight || c.height;
+          const s0 = Math.min(cw / vw, stageH / vh);
+          const Zm = zoomOf(), s = s0 * Zm.k;
+          const ox = ((cw - vw * s0) / 2) * Zm.k + Zm.tx;
+          const oy = ((stageH - vh * s0) / 2) * Zm.k + Zm.ty;
+          octx.save();
+          if (S.mirror) { octx.translate(cw, 0); octx.scale(-1, 1); }
+          octx.drawImage(v, ox, oy, vw * s, vh * s);
+          octx.restore();
+        }
+        if (canvas.width > 0 && canvas.height > 0) {
+          octx.drawImage(canvas, 0, 0, cw, stageH);
+        }
+        octx.restore();
+      }
+      if (use3d && avCanvas && avCanvas.width > 0 && avCanvas.height > 0) {
+        const x0 = split ? paneW() : 0;
+        const w0 = split ? stageW - x0 : stageW;
+        octx.drawImage(avCanvas, x0, 0, w0, stageH);
+        if (split) {
+          octx.fillStyle = "#24271f";
+          octx.fillRect(x0, 0, 1, stageH);
+        }
+      }
+
+      const filename = (S.swing.clip || "swing") + "-" + S.view + "-f" + (S.frame + 1) + ".png";
+      if (off.toBlob) {
+        off.toBlob((blob) => {
+          if (!blob) { toast("Could not create snapshot image.", true); return; }
+          downloadBlob(blob, filename);
+          toast("Saved " + filename);
+        }, "image/png");
+      } else {
+        const a = document.createElement("a");
+        a.href = off.toDataURL("image/png");
+        a.download = filename;
+        document.body.appendChild(a); a.click(); a.remove();
+        toast("Saved " + filename);
+      }
+    } catch (err) {
+      toast("Could not save snapshot: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  function exportCsv() {
+    if (!S.swing || !S.viewKeys.length) return;
+    const csvCell = (v) => {
+      if (v == null) return "";
+      const s = String(v);
+      return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    };
+    const rows = [["View", "Measurement", "Unit", "Trust"].concat(P_ORDER)];
+    for (const k of S.viewKeys) {
+      const r = S.views[k];
+      if (!r || !Array.isArray(r.measurements)) continue;
+      const viewName = VIEW_LABEL[k] || k;
+      for (const m of r.measurements) {
+        const row = [viewName, m.label || m.id, m.unit || "", m.trust || ""];
+        for (const p of P_ORDER) {
+          const val = m.at ? m.at[p] : null;
+          row.push(isNum(val) ? (m.unit === "in" ? (Math.round(val * 10) / 10).toFixed(1) : String(Math.round(val * 10) / 10)) : "");
+        }
+        rows.push(row);
+      }
+    }
+    const csv = rows.map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
+    const filename = (S.swing.clip || "swing") + "-measurements.csv";
+    downloadBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), filename);
+    toast("Downloaded " + filename);
+  }
+
+  function setupHelpDialog() {
+    const dlg = $("helpDlg");
+    if (!dlg) return;
+    const sections = [
+      ["Playback & positions (Swing tab)", [
+        ["Space", "Play or pause"],
+        ["← / →", "Step back or forward 1 frame"],
+        ["Shift + ← / →", "Jump back or forward 10 frames"],
+        ["1–9, 0", "Jump to P1–P9 or P10"],
+        ["Shift + 1–9, 0", "Move P1–P10 marker to the current frame"],
+      ]],
+      ["Video, 3D & zoom (Swing tab)", [
+        ["V", "Show or hide video"],
+        ["A", "Show or hide 3D avatar"],
+        ["R", "Toggle comparison overlay in 3D"],
+        ["Z", "Zoom to golfer or reset zoom"],
+        ["+ / -", "Zoom in or out"],
+      ]],
+      ["Data tab & general", [
+        ["M", "Mirror left / right (viewing only)"],
+        ["← / → or 1–0", "Switch P position on Compare"],
+        ["?", "Open or close this shortcuts list"],
+        ["Esc", "Close open dialog"],
+      ]],
+    ];
+    dlg.textContent = "";
+    const wrap = document.createElement("div");
+    wrap.className = "help-body";
+    const head = document.createElement("div");
+    head.className = "help-head";
+    const h2 = document.createElement("h2");
+    h2.textContent = "Keyboard shortcuts";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "pill";
+    close.id = "helpClose";
+    close.textContent = "Close";
+    close.addEventListener("click", () => dlg.close());
+    head.append(h2, close);
+    wrap.appendChild(head);
+    for (const [title, items] of sections) {
+      const h3 = document.createElement("h3");
+      h3.className = "help-sec";
+      h3.textContent = title;
+      wrap.appendChild(h3);
+      const list = document.createElement("div");
+      list.className = "help-list";
+      for (const [key, desc] of items) {
+        const row = document.createElement("div");
+        row.className = "help-row";
+        const kbd = document.createElement("kbd");
+        kbd.className = "help-key";
+        kbd.textContent = key;
+        const span = document.createElement("span");
+        span.textContent = desc;
+        row.append(kbd, span);
+        list.appendChild(row);
+      }
+      wrap.appendChild(list);
+    }
+    dlg.appendChild(wrap);
+    dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
+  }
+
+  function toggleHelp() {
+    const dlg = $("helpDlg");
+    if (!dlg) return;
+    if (dlg.open) dlg.close();
+    else dlg.showModal();
   }
 
   // ---------- mirror ----------
@@ -1214,11 +1472,24 @@
     $("btnAvatar").addEventListener("click", () => setAvatar(!S.avatar));
     $("btnVideo").addEventListener("click", () => setVideo(!S.showVideo));
     $("btnMirror").addEventListener("click", () => setMirror(!S.mirror));
+    if ($("btnSnapshot")) $("btnSnapshot").addEventListener("click", saveSnapshot);
+    if ($("btnExportCsv")) $("btnExportCsv").addEventListener("click", exportCsv);
+    if ($("btnHelp")) $("btnHelp").addEventListener("click", toggleHelp);
+    setupHelpDialog();
+    const mp = $("markerPick");
+    if (mp) {
+      mp.addEventListener("change", () => {
+        const val = mp.value;
+        mp.value = "";
+        mp.blur();
+        if (val) setMarkerHere(val);
+      });
+    }
 
-    // keep Space from "clicking" whichever button has focus
-    for (const b of document.querySelectorAll("button")) b.addEventListener("keydown", (e) => {
-      if (e.key === " " || e.key === "Enter") e.preventDefault();
-    });
+    // Keep Space from re-clicking stage/transport buttons without blocking Enter for accessibility
+    for (const b of document.querySelectorAll(".stage button, .transport button")) {
+      b.addEventListener("keydown", (e) => { if (e.key === " ") e.preventDefault(); });
+    }
 
     const tl = $("timeline");
     let dragging = false;
@@ -1241,12 +1512,19 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const openDlg = document.querySelector("dialog[open]");
+      if (openDlg) {
+        if (e.key === "?" && openDlg.id === "helpDlg") { e.preventDefault(); openDlg.close(); }
+        return;
+      }
       const tag = (e.target && e.target.tagName) || "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "?") { e.preventDefault(); toggleHelp(); return; }
+      if (e.key === "m" || e.key === "M") { e.preventDefault(); setMirror(!S.mirror); return; }
+      if (S.tab !== "analyze") return;
       if (e.key === "ArrowLeft") { e.preventDefault(); step(e.shiftKey ? -10 : -1); }
       else if (e.key === "ArrowRight") { e.preventDefault(); step(e.shiftKey ? 10 : 1); }
       else if (e.key === " " || e.code === "Space") { e.preventDefault(); togglePlay(); }
-      else if (e.key === "m" || e.key === "M") { e.preventDefault(); setMirror(!S.mirror); }
       else if ((e.key === "r" || e.key === "R") && S.avatar) { e.preventDefault(); S.ghost = !S.ghost; render(); }
       else if (e.key === "a" || e.key === "A") { e.preventDefault(); setAvatar(!S.avatar); }
       else if (e.key === "v" || e.key === "V") { e.preventDefault(); setVideo(!S.showVideo); }
@@ -1325,13 +1603,18 @@
     bindZoom();
     applyZoom();
     buildTicks();
+    syncMarkerPick();
     updateStageMsg();
     const hash = location.hash.replace("#", "");
     setTab(["data", "measurements", "compare", "rory"].includes(hash) ? "data" : "analyze");
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => render());
   }
 
-  // Exposed for testing in the console / headless checks.
-  window.MotionLab = { state: S, render, setFrame, jumpToP, setView, setTab, play, pause, setMarkerHere, setMirror, loadHanded, handedOf, shownHand };
+  // Exposed for other viewer modules, console, and headless checks.
+  window.MotionLab = {
+    state: S, render, setFrame, jumpToP, setView, setTab, play, pause,
+    setMarkerHere, setMirror, loadHanded, handedOf, shownHand,
+    getCompareClip, setCompareClip, setSwings, getSwings, toast,
+  };
   init();
 })();
