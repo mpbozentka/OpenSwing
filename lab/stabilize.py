@@ -1,39 +1,70 @@
 """Measure how the camera moved during a clip, so hand-held shake can be taken out.
 
-    uv run python lab/stabilize.py markers/<clip>.json [--check]
+    uv run python lab/stabilize.py markers/<clip>.json [--check] [--background-only]
 
 The golf ball is the reference: the ball is followed from the
 start of the clip until it is hit, and the picture is shifted so the ball stays
 exactly where it was at address. After the hit there is no ball, so fixed
 points on the ground and trees carry the correction on from the ball's last
-position. The same fixed points are used on their own only if no ball is found.
+position. The same fixed points are used on their own only if no ball is found
+(or when --background-only is passed).
 
 Writes out/<clip>/<view>/camera.json: for every frame a 2x3 matrix that moves
 a point in that frame to where it would be had the camera not moved since
 address. lab/measure.py and lab/fuse3d.py use it when it is there.
 """
+import argparse
 import json
-import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
-from scipy.signal import medfilt
+from scipy.ndimage import median_filter
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def find_ball(out_dir, frames, s, f1, f7, body_px, later=()):
-    """Follow the golf ball from the first frame until it is hit. Returns (track[frame] = x, y in these pixels, last frame) or None.
+def _safe_medfilt(x, k):
+    n = len(x)
+    w = min(k, n if n % 2 == 1 else max(1, n - 1))
+    return median_filter(x, size=w, mode="nearest") if w >= 3 else x.copy()
+
+
+def _estimate_ipp(out_dir, xy, I, height_in):
+    res_f = out_dir / "result.json"
+    if res_f.exists():
+        return float(json.loads(res_f.read_text())["clip"]["inches_per_pixel"])
+    cj = out_dir / "club.json"
+    if cj.exists():
+        c = json.loads(cj.read_text())
+        if c.get("inches_per_pixel"):
+            return float(c["inches_per_pixel"])
+    heel = np.maximum(xy[:, I["l_heel"], 1], xy[:, I["r_heel"], 1])
+    span = heel - xy[:, I["head"], 1]
+    stand_px = float(np.nanpercentile(span, 99)) if np.isfinite(span).any() else np.nan
+    if not np.isfinite(stand_px) or stand_px <= 0:
+        return None
+    return float(height_in) / stand_px
+
+
+def find_ball(out_dir, frames, s, f1, f7, body_px, later=(), ipp=None):
+    """Follow the golf ball from the first frame until it is hit. Returns (track[frame] = x, y in these pixels, first frame, last frame) or None.
 
     The ball is the small bright blob nearest the clubhead at address (lab/club.py says where the clubhead is)."""
     cj = out_dir / "club.json"
     if not cj.exists():
         return None
     c = json.loads(cj.read_text())
-    res = json.loads((out_dir / "result.json").read_text())
-    L = c["club_in"] / res["clip"]["inches_per_pixel"] * s
-    r = max(2.0, 0.84 / res["clip"]["inches_per_pixel"] * s)          # ball radius here
+    if ipp is None:
+        res_f = out_dir / "result.json"
+        if res_f.exists():
+            ipp = float(json.loads(res_f.read_text())["clip"]["inches_per_pixel"])
+        elif c.get("inches_per_pixel"):
+            ipp = float(c["inches_per_pixel"])
+        else:
+            return None
+    L = c["club_in"] / ipp * s
+    r = max(2.0, 0.84 / ipp * s)          # ball radius here
     hx, hy = np.array(c["hands_px"][f1]) * s
     a = np.deg2rad(c["angle_deg"][f1])
     head = np.array([hx + np.cos(a) * L, hy + np.sin(a) * L])
@@ -101,7 +132,7 @@ def find_ball(out_dir, frames, s, f1, f7, body_px, later=()):
     return track, first, last
 
 
-def run(marker_file, check=False):
+def run(marker_file, check=False, background_only=False):
     cfg = json.loads(Path(marker_file).read_text())
     clip = cfg["clip"]
     for view, vcfg in cfg["views"].items():
@@ -112,29 +143,45 @@ def run(marker_file, check=False):
         xy = d["clean"]
         W, H = [int(v) for v in d["size"]]
         s = min(1.0, 960 / max(W, H))
-        cap = cv2.VideoCapture(str(ROOT / "clips" / clip / f"{view}.mp4"))
+        video_path = ROOT / "clips" / clip / f"{view}.mp4"
+        cap = cv2.VideoCapture(str(video_path))
         frames = []
-        while True:
-            ok, fr = cap.read()
-            if not ok:
-                break
-            g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
-            frames.append(cv2.resize(g, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s != 1 else g)
-        cap.release()
+        try:
+            if not cap.isOpened():
+                print(view, f"could not open video: {video_path}; skipped")
+                continue
+            while True:
+                ok, fr = cap.read()
+                if not ok:
+                    break
+                g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+                frames.append(cv2.resize(g, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s != 1 else g)
+        finally:
+            cap.release()
+        if len(frames) == 0:
+            print(view, f"video has no readable frames: {video_path}; skipped")
+            continue
         n = min(len(frames), len(xy))
+        if n == 0:
+            print(view, "no tracked frames to stabilize; skipped")
+            continue
         f1 = min(vcfg["positions"]["P1"], n - 1)
         h, w = frames[0].shape
 
         # where the golfer ever is (plus room for the arms and club near the body), and the sky above his head
         pts = xy[:n].reshape(-1, 2) * s
         pts = pts[~np.isnan(pts).any(axis=1)]
+        if len(pts) == 0:
+            print(view, "no valid skeleton points; skipped")
+            continue
         x0, y0 = np.percentile(pts, 1, axis=0)
         x1, y1 = np.percentile(pts, 99, axis=0)
         padx, pady = 0.35 * (x1 - x0) + 0.25 * (y1 - y0), 0.12 * (y1 - y0)
         mask = np.full((h, w), 255, np.uint8)
         mask[max(0, int(y0 - pady)):int(y1 + pady), max(0, int(x0 - padx)):int(x1 + padx)] = 0
         head_y = np.nanmin(xy[f1, :, 1]) * s
-        mask[:max(0, int(head_y - 0.25 * (y1 - y0))), :] = 0     # clouds drift; leave the sky out
+        if np.isfinite(head_y):
+            mask[:max(0, int(head_y - 0.25 * (y1 - y0))), :] = 0     # clouds drift; leave the sky out
 
         ref = frames[f1]
         p0 = cv2.goodFeaturesToTrack(ref, 900, 0.005, 9, mask=mask, blockSize=7)
@@ -167,32 +214,51 @@ def run(marker_file, check=False):
         # a light median over time knocks out one-frame slips
         for a in range(2):
             for b in range(3):
-                mats[:, a, b] = medfilt(mats[:, a, b], 5)
+                mats[:, a, b] = _safe_medfilt(mats[:, a, b], 5)
         mats[:, :, 2] /= s   # back to full-size pixels
 
-        # --- the golf ball is the reference: hold it still. Background points only carry on after the ball is hit. ---
-        ball = find_ball(out_dir, frames, s, f1, vcfg["positions"]["P7"], float(np.nanpercentile(pts[:, 1], 99) - np.nanpercentile(pts[:, 1], 1)),
-                         later=[vcfg["positions"][p] for p in ("P2", "P3") if p in vcfg["positions"]])
+        # anchor the background transform at f1 so address has exact identity (zero shift, zoom=1, tilt=0)
+        R1 = mats[f1, :, :2]
+        if abs(float(np.linalg.det(R1))) > 1e-6:
+            R1_inv = np.linalg.inv(R1)
+            t1 = mats[f1, :, 2].copy()
+            mats[:, :, :2] = np.einsum("ab,fbc->fac", R1_inv, mats[:, :, :2])
+            mats[:, :, 2] = np.einsum("ab,fb->fa", R1_inv, mats[:, :, 2] - t1[None, :])
+
+        # --- the golf ball is the reference: hold it still while keeping background tilt/zoom. ---
+        # Background points carry on smoothly before the ball is seen and after it is hit.
+        ball = None
+        if not background_only:
+            ipp = _estimate_ipp(out_dir, xy, I, cfg.get("height_in", 70.0))
+            ball = find_ball(out_dir, frames, s, f1, vcfg["positions"]["P7"],
+                             float(np.nanpercentile(pts[:, 1], 99) - np.nanpercentile(pts[:, 1], 1)),
+                             later=[vcfg["positions"][p] for p in ("P2", "P3") if p in vcfg["positions"]],
+                             ipp=ipp)
         ball_info = None
         if ball is not None:
-            track, first, last = ball                # half-size pixels, good from first to last
-            b0 = track[max(first, min(f1, last))] / s   # the ball where it was first seen clearly
-            bg_at_ball = np.array([m[:, :2] @ b0 + m[:, 2] - b0 for m in mats])   # what the background says, at the ball's spot
-            shift = np.zeros((n, 2))
-            shift[first:last + 1] = b0 - track[first:last + 1] / s
-            shift[last + 1:] = shift[last] + (bg_at_ball[last + 1:] - bg_at_ball[last])
-            shift[:first] = shift[first] + (bg_at_ball[:first] - bg_at_ball[first])
-            agree = np.abs(shift[first:last + 1] - bg_at_ball[first:last + 1]).max()
+            track, first, last = ball                # scaled pixels, good from first to last
+            R = mats[:, :, :2]                       # preserve background rotation (tilt) and zoom
+            t_bg = mats[:, :, 2].copy()              # background translation in full-size pixels
+            b_ref_idx = max(first, min(f1, last))
+            b0 = track[b_ref_idx] / s                # the ball where it was first seen clearly
+            t_ball = np.zeros((n, 2))
+            t_ball[first:last + 1] = b0[None, :] - np.einsum("fab,fb->fa", R[first:last + 1], track[first:last + 1] / s)
+            t_ball[last + 1:] = t_ball[last] + (t_bg[last + 1:] - t_bg[last])
+            t_ball[:first] = t_ball[first] + (t_bg[:first] - t_bg[first])
+            delta = t_ball - t_bg
+            agree = float(np.abs(delta[first:last + 1] - delta[b_ref_idx]).max())
             for k in range(2):
-                shift[:, k] = medfilt(shift[:, k], 11)   # drops short blips, e.g. the clubhead touching the ball
-            zero = np.median(shift[max(0, f1 - 8): f1 + 9], axis=0)
-            b0 = b0 - zero                               # where the ball sat at address
-            shift = shift - zero                         # address is the zero point
-            mats = np.tile(np.array([[1, 0, 0], [0, 1, 0]], float), (n, 1, 1))
-            mats[:, :, 2] = shift
+                delta[:, k] = _safe_medfilt(delta[:, k], 11)   # drops short blips, e.g. the clubhead touching the ball
+            t_comb = t_bg + delta
+            # anchor at f1 (where R[f1] == I) so mats[f1] @ b0 == b0 and address has zero shift
+            zero = (R[f1] @ b0 + t_comb[f1]) - b0
+            b0 = b0 - zero                           # where the ball sat at address
+            mats[:, :, 2] = t_comb - zero
             ball_info = {"at_address_px": [round(float(v), 1) for v in b0], "followed_from_frame": int(first), "followed_to_frame": int(last),
                          "largest_gap_to_background_px": round(float(agree), 1)}
             print("   ball at address (%.0f, %.0f), followed to frame %d; ball and background differ by at most %.1f px" % (b0[0], b0[1], last, agree))
+        elif background_only:
+            print("   background-only mode; using the background points")
         else:
             print("   ball not found; using the background points")
 
@@ -223,7 +289,7 @@ def run(marker_file, check=False):
             # address frame next to the impact frame, raw and corrected, with fixed points marked
             f7 = min(pos["P7"], n - 1)
             M = mats[f7].copy(); M[:, 2] *= s
-            if ball is not None:
+            if ball is not None and not np.isnan(ball[0][f1]).any():
                 bx, by = (ball[0][f1]).astype(int)
                 cv2.circle(ref, (bx, by), 12, 255, 2)
             fixed = cv2.warpAffine(frames[f7], M, (w, h))
@@ -238,4 +304,9 @@ def run(marker_file, check=False):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], "--check" in sys.argv)
+    ap = argparse.ArgumentParser(description="Measure and remove camera movement in a swing clip.")
+    ap.add_argument("marker_file")
+    ap.add_argument("--check", action="store_true", help="write camera-check.jpg side-by-side image")
+    ap.add_argument("--background-only", action="store_true", help="use background optical flow only, skip ball tracking")
+    args = ap.parse_args()
+    run(args.marker_file, check=args.check, background_only=args.background_only)
